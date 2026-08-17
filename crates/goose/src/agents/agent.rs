@@ -934,6 +934,11 @@ impl Agent {
         }
     }
 
+    /// Get a clone of the shared provider handle for concurrent access.
+    pub fn provider_shared(&self) -> SharedProvider {
+        Arc::clone(&self.provider)
+    }
+
     /// Resolve the active model config for a session.
     ///
     /// The session is the source of truth for the selected model and its

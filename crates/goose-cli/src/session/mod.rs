@@ -16,8 +16,6 @@ use goose::conversation::{fix_conversation, merge_consecutive_messages_for_reque
 use std::env;
 use std::io::Write;
 use std::str::FromStr;
-use tokio::signal::ctrl_c;
-use tokio_util::task::AbortOnDropHandle;
 
 pub use builder::{build_session, SessionBuilderConfig};
 use console::Color;
@@ -59,6 +57,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio;
@@ -212,6 +211,12 @@ pub struct CliSession {
     retry_config: Option<RetryConfig>,
     output_format: String,
     stats: bool,
+    streaming: Arc<AtomicBool>,
+    session_started_at: Option<std::time::Instant>,
+    response_state:
+        Arc<tokio::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>>,
+    active_subagents: Arc<std::sync::atomic::AtomicUsize>,
+    interrupt_token: Arc<std::sync::Mutex<CancellationToken>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +334,11 @@ impl CliSession {
             retry_config,
             output_format,
             stats,
+            streaming: Arc::new(AtomicBool::new(false)),
+            session_started_at: None,
+            response_state: Arc::new(tokio::sync::Mutex::new((None, None))),
+            active_subagents: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            interrupt_token: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
         }
     }
 
@@ -533,6 +543,7 @@ impl CliSession {
     ) -> Result<()> {
         let cancel_token = cancel_token.clone();
         self.push_message(message);
+        *self.response_state.lock().await = (Some(std::time::Instant::now()), None);
         self.process_agent_response(interactive, cancel_token)
             .await?;
         Ok(())
@@ -566,6 +577,136 @@ impl CliSession {
     }
 
     async fn run_interactive(&mut self, prompt: Option<String>) -> Result<()> {
+        output::setup_context_bar();
+
+        let started_at = std::time::Instant::now();
+        self.session_started_at = Some(started_at);
+        let refresh_token = CancellationToken::new();
+        let refresh_handle = self.spawn_context_bar_refresh(
+            refresh_token.clone(),
+            started_at,
+            self.response_state.clone(),
+            self.active_subagents.clone(),
+        );
+
+        let (input_tx, input_rx) = std::sync::mpsc::channel::<input::ConcurrentInputEvent>();
+        let queued_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let input_handle = input::spawn_concurrent_input(
+            input_tx.clone(),
+            queued_count.clone(),
+            self.interrupt_token.clone(),
+        );
+
+        let result = self
+            .run_interactive_inner(prompt, input_rx, queued_count.clone())
+            .await;
+
+        drop(input_tx);
+        refresh_token.cancel();
+        let _ = refresh_handle.await;
+
+        output::teardown_context_bar();
+
+        let _ = input_handle;
+
+        if result.is_ok() {
+            std::process::exit(0);
+        }
+
+        result
+    }
+
+    fn spawn_context_bar_refresh(
+        &self,
+        cancel: CancellationToken,
+        started_at: std::time::Instant,
+        response_state: Arc<
+            tokio::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>,
+        >,
+        active_subagents: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        let session_manager = self.agent.config.session_manager.clone();
+        let session_id = self.session_id.clone();
+        let provider = self.agent.provider_shared();
+
+        tokio::spawn(async move {
+            let provider_name = {
+                let provider_guard = provider.lock().await;
+                match &*provider_guard {
+                    Some(p) => p.get_name().to_string(),
+                    None => String::new(),
+                }
+            };
+            let mut interval = tokio::time::interval(Duration::from_millis(120));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+
+            let mut last_size = output::terminal_size();
+
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
+
+                let current_size = output::terminal_size();
+                if current_size != last_size {
+                    output::teardown_context_bar();
+                    output::setup_context_bar();
+                    last_size = current_size;
+                }
+
+                let session = match session_manager.get_session(&session_id, false).await {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+
+                let model_config = match session.model_config {
+                    Some(mc) => mc,
+                    None => continue,
+                };
+
+                let context_limit = {
+                    let provider_arc = {
+                        let provider_guard = provider.lock().await;
+                        match &*provider_guard {
+                            Some(p) => Arc::clone(p),
+                            None => continue,
+                        }
+                    };
+                    provider_arc
+                        .get_context_limit(&model_config)
+                        .await
+                        .unwrap_or_else(|_| model_config.context_limit())
+                };
+
+                let total_tokens = session.usage.total_tokens.unwrap_or(0) as usize;
+                let (response_started, last_response_duration) = *response_state.lock().await;
+                let subagent_count = active_subagents.load(std::sync::atomic::Ordering::Relaxed);
+                output::render_top_bar();
+                output::render_context_bar(
+                    started_at,
+                    response_started,
+                    last_response_duration,
+                    total_tokens,
+                    context_limit,
+                    subagent_count,
+                );
+                output::render_model_info_bar(
+                    &provider_name,
+                    &model_config.model_name,
+                    subagent_count,
+                );
+            }
+        })
+    }
+
+    async fn run_interactive_inner(
+        &mut self,
+        prompt: Option<String>,
+        input_rx: std::sync::mpsc::Receiver<input::ConcurrentInputEvent>,
+        queued_count: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<()> {
         if let Some(prompt) = prompt {
             let msg = Message::user().with_text(&prompt);
             self.process_message(msg, CancellationToken::default(), true)
@@ -574,33 +715,127 @@ impl CliSession {
 
         self.update_completion_cache().await?;
 
-        let mut editor = self.create_editor()?;
         let history_manager = HistoryManager::new();
-        history_manager.load(&mut editor);
 
         loop {
             self.display_context_usage().await?;
 
-            let conversation_strings: Vec<String> = self
-                .messages
-                .user_visible_messages()
-                .iter()
-                .map(|msg| {
-                    let role = match msg.role {
-                        rmcp::model::Role::User => "User",
-                        rmcp::model::Role::Assistant => "Assistant",
-                    };
-                    format!("## {}: {}", role, msg.as_concat_text())
-                })
-                .collect();
-
             output::run_status_hook("waiting");
-            let input = input::get_input(&mut editor, Some(&conversation_strings))?;
-            if matches!(input, InputResult::Exit) {
-                break;
+
+            let event = match input_rx.recv() {
+                Ok(e) => e,
+                Err(_) => break,
+            };
+
+            match event {
+                input::ConcurrentInputEvent::Exit => break,
+                input::ConcurrentInputEvent::Interrupt => {
+                    continue;
+                }
+                input::ConcurrentInputEvent::Message(content) => {
+                    queued_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    output::render_input_line("", 0, 0);
+
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+
+                    if content.starts_with('/') {
+                        if let Some(result) = input::handle_slash_command_pub(&content) {
+                            match result {
+                                InputResult::Exit => break,
+                                InputResult::Retry => continue,
+                                _ => {
+                                    let conversation_strings: Vec<String> = self
+                                        .messages
+                                        .user_visible_messages()
+                                        .iter()
+                                        .map(|msg| {
+                                            let role = match msg.role {
+                                                rmcp::model::Role::User => "User",
+                                                rmcp::model::Role::Assistant => "Assistant",
+                                            };
+                                            format!("## {}: {}", role, msg.as_concat_text())
+                                        })
+                                        .collect();
+                                    self.handle_input(
+                                        result,
+                                        &history_manager,
+                                        &conversation_strings,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        } else {
+                            self.handle_message_input_simple(&content, &history_manager)
+                                .await?;
+                        }
+                    } else {
+                        self.handle_message_input_simple(&content, &history_manager)
+                            .await?;
+                    }
+
+                    while let Ok(next) = input_rx.try_recv() {
+                        match next {
+                            input::ConcurrentInputEvent::Exit => {
+                                return Ok(());
+                            }
+                            input::ConcurrentInputEvent::Interrupt => {
+                                continue;
+                            }
+                            input::ConcurrentInputEvent::Message(msg) => {
+                                queued_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                output::render_input_line("", 0, 0);
+
+                                if msg.trim().is_empty() {
+                                    continue;
+                                }
+
+                                if msg.starts_with('/') {
+                                    if let Some(result) = input::handle_slash_command_pub(&msg) {
+                                        match result {
+                                            InputResult::Exit => return Ok(()),
+                                            InputResult::Retry => continue,
+                                            _ => {
+                                                let conversation_strings: Vec<String> = self
+                                                    .messages
+                                                    .user_visible_messages()
+                                                    .iter()
+                                                    .map(|m| {
+                                                        let role = match m.role {
+                                                            rmcp::model::Role::User => "User",
+                                                            rmcp::model::Role::Assistant => {
+                                                                "Assistant"
+                                                            }
+                                                        };
+                                                        format!(
+                                                            "## {}: {}",
+                                                            role,
+                                                            m.as_concat_text()
+                                                        )
+                                                    })
+                                                    .collect();
+                                                self.handle_input(
+                                                    result,
+                                                    &history_manager,
+                                                    &conversation_strings,
+                                                )
+                                                .await?;
+                                            }
+                                        }
+                                    } else {
+                                        self.handle_message_input_simple(&msg, &history_manager)
+                                            .await?;
+                                    }
+                                } else {
+                                    self.handle_message_input_simple(&msg, &history_manager)
+                                        .await?;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            self.handle_input(input, &history_manager, &mut editor, &conversation_strings)
-                .await?;
         }
 
         Ok(())
@@ -629,54 +864,39 @@ impl CliSession {
         &mut self,
         input: InputResult,
         history: &HistoryManager,
-        editor: &mut rustyline::Editor<GooseCompleter, rustyline::history::DefaultHistory>,
         conversation_messages: &[String],
     ) -> Result<()> {
         match input {
             InputResult::Message(content) => {
-                self.handle_message_input(&content, history, editor).await?;
+                self.handle_message_input_simple(&content, history).await?;
             }
             InputResult::Exit => unreachable!("Exit is handled in the main loop"),
-            InputResult::AddExtension(cmd) => {
-                history.save(editor);
-                match self.add_extension(cmd.clone()).await {
-                    Ok(_) => output::render_extension_success(&cmd),
-                    Err(e) => output::render_extension_error(&cmd, &e.to_string()),
-                }
-            }
-            InputResult::AddBuiltin(names) => {
-                history.save(editor);
-                match self.add_builtin(names.clone()).await {
-                    Ok(_) => output::render_builtin_success(&names),
-                    Err(e) => output::render_builtin_error(&names, &e.to_string()),
-                }
-            }
+            InputResult::AddExtension(cmd) => match self.add_extension(cmd.clone()).await {
+                Ok(_) => output::render_extension_success(&cmd),
+                Err(e) => output::render_extension_error(&cmd, &e.to_string()),
+            },
+            InputResult::AddBuiltin(names) => match self.add_builtin(names.clone()).await {
+                Ok(_) => output::render_builtin_success(&names),
+                Err(e) => output::render_builtin_error(&names, &e.to_string()),
+            },
             InputResult::ToggleTheme => {
-                history.save(editor);
                 self.handle_toggle_theme();
             }
             InputResult::ToggleFullToolOutput => {
-                history.save(editor);
                 self.handle_toggle_full_tool_output();
             }
             InputResult::SelectTheme(theme_name) => {
-                history.save(editor);
                 self.handle_select_theme(&theme_name);
             }
             InputResult::Retry => {}
-            InputResult::ListPrompts(extension) => {
-                history.save(editor);
-                match self.list_prompts(extension).await {
-                    Ok(prompts) => output::render_prompts(&prompts),
-                    Err(e) => output::render_error(&e.to_string()),
-                }
-            }
+            InputResult::ListPrompts(extension) => match self.list_prompts(extension).await {
+                Ok(prompts) => output::render_prompts(&prompts),
+                Err(e) => output::render_error(&e.to_string()),
+            },
             InputResult::GooseMode(mode) => {
-                history.save(editor);
                 self.handle_goose_mode(&mode).await?;
             }
             InputResult::Model(options) => {
-                history.save(editor);
                 self.handle_model(options).await?;
             }
             InputResult::Plan(options) => {
@@ -687,62 +907,50 @@ impl CliSession {
                 output::render_exit_plan_mode();
             }
             InputResult::Clear => {
-                history.save(editor);
                 self.handle_clear().await?;
             }
             InputResult::New => {
-                history.save(editor);
                 self.handle_new().await?;
             }
             InputResult::PromptCommand(opts) => {
-                history.save(editor);
                 self.handle_prompt_command(opts).await?;
             }
             InputResult::Recipe(filepath_opt) => {
-                history.save(editor);
                 self.handle_recipe(filepath_opt).await;
             }
             InputResult::Compact => {
-                history.save(editor);
                 self.handle_compact().await?;
             }
-            InputResult::Edit(prefill) => {
-                history.save(editor);
-                match crate::session::editor::resolve_editor_command() {
-                    Some(editor_cmd) => {
-                        let messages: Vec<&str> =
-                            conversation_messages.iter().map(|s| s.as_str()).collect();
-                        match crate::session::editor::get_editor_input(
-                            &editor_cmd,
-                            &messages,
-                            prefill.as_deref(),
-                        ) {
-                            Ok((message, true)) => {
-                                editor.add_history_entry(message.as_str())?;
-                                history.save(editor);
-                                self.handle_message_input(&message, history, editor).await?;
-                            }
-                            Ok((_, false)) => {}
-                            Err(e) => {
-                                output::render_error(&format!("Failed to open editor: {}", e));
-                            }
+            InputResult::Edit(prefill) => match crate::session::editor::resolve_editor_command() {
+                Some(editor_cmd) => {
+                    let messages: Vec<&str> =
+                        conversation_messages.iter().map(|s| s.as_str()).collect();
+                    match crate::session::editor::get_editor_input(
+                        &editor_cmd,
+                        &messages,
+                        prefill.as_deref(),
+                    ) {
+                        Ok((message, true)) => {
+                            self.handle_message_input_simple(&message, history).await?;
+                        }
+                        Ok((_, false)) => {}
+                        Err(e) => {
+                            output::render_error(&format!("Failed to open editor: {}", e));
                         }
                     }
-                    None => {
-                        output::render_error(
-                            "No editor found. Set one with:\n  \
+                }
+                None => {
+                    output::render_error(
+                        "No editor found. Set one with:\n  \
                                  goose configure set goose_prompt_editor \"vim\"\n  \
                                  or set $VISUAL or $EDITOR in your shell.",
-                        );
-                    }
+                    );
                 }
-            }
+            },
             InputResult::LoadSkills(names) => {
-                history.save(editor);
                 self.handle_load_skills(&names).await?;
             }
             InputResult::ListSkills => {
-                history.save(editor);
                 self.handle_list_skills().await?;
             }
         }
@@ -762,12 +970,64 @@ impl CliSession {
 
                 let _provider = self.agent.provider().await?;
 
-                println!();
+                output::render_user_message(content);
                 output::run_status_hook("thinking");
                 output::show_thinking();
                 let start_time = Instant::now();
-                self.process_agent_response(true, CancellationToken::default())
+                {
+                    let mut state = self.response_state.lock().await;
+                    state.0 = Some(std::time::Instant::now());
+                    state.1 = None;
+                }
+                self.process_agent_response_interruptible(true).await?;
+                {
+                    let mut state = self.response_state.lock().await;
+                    state.1 = Some(start_time.elapsed());
+                    state.0 = None;
+                }
+                output::hide_thinking();
+
+                let elapsed = start_time.elapsed();
+                let elapsed_str = format_elapsed_time(elapsed);
+                println!("{}", console::style(format!("  ⏱ {}", elapsed_str)).dim());
+            }
+            RunMode::Plan => {
+                let mut plan_messages = self.messages.clone();
+                plan_messages.push(Message::user().with_text(content));
+                let (reasoner, reasoner_model_config) = get_reasoner().await?;
+                self.plan_with_reasoner_model(plan_messages, reasoner, reasoner_model_config)
                     .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_message_input_simple(
+        &mut self,
+        content: &str,
+        _history: &HistoryManager,
+    ) -> Result<()> {
+        match self.run_mode {
+            RunMode::Normal => {
+                self.push_message(Message::user().with_text(content));
+
+                let _provider = self.agent.provider().await?;
+
+                output::render_user_message(content);
+                output::run_status_hook("thinking");
+                output::show_thinking();
+                let start_time = Instant::now();
+                {
+                    let mut state = self.response_state.lock().await;
+                    state.0 = Some(std::time::Instant::now());
+                    state.1 = None;
+                }
+                self.process_agent_response_interruptible(true).await?;
+                {
+                    let mut state = self.response_state.lock().await;
+                    state.1 = Some(start_time.elapsed());
+                    state.0 = None;
+                }
                 output::hide_thinking();
 
                 let elapsed = start_time.elapsed();
@@ -1228,9 +1488,7 @@ impl CliSession {
         );
         self.push_message(Message::user().with_text(&message));
         output::show_thinking();
-        let result = self
-            .process_agent_response(true, CancellationToken::default())
-            .await;
+        let result = self.process_agent_response_interruptible(true).await;
         output::hide_thinking();
         result?;
 
@@ -1301,8 +1559,7 @@ impl CliSession {
         if should_summarize {
             self.push_message(Message::user().with_text(COMPACT_TRIGGERS[0]));
             output::show_thinking();
-            self.process_agent_response(true, CancellationToken::default())
-                .await?;
+            self.process_agent_response_interruptible(true).await?;
             output::hide_thinking();
         } else {
             println!("{}", console::style("Compaction cancelled.").yellow());
@@ -1383,8 +1640,7 @@ impl CliSession {
                     self.push_message(plan_message);
                     // act on the plan
                     output::show_thinking();
-                    self.process_agent_response(true, CancellationToken::default())
-                        .await?;
+                    self.process_agent_response_interruptible(true).await?;
                     output::hide_thinking();
 
                     // Reset run & goose mode
@@ -1420,6 +1676,15 @@ impl CliSession {
         Ok(())
     }
 
+    async fn process_agent_response_interruptible(&mut self, interactive: bool) -> Result<()> {
+        let cancel_token = CancellationToken::new();
+        {
+            let mut guard = self.interrupt_token.lock().unwrap();
+            *guard = cancel_token.clone();
+        }
+        self.process_agent_response(interactive, cancel_token).await
+    }
+
     async fn process_agent_response(
         &mut self,
         interactive: bool,
@@ -1439,14 +1704,6 @@ impl CliSession {
             .last()
             .ok_or_else(|| anyhow::anyhow!("No user message"))?;
 
-        let cancel_token_interrupt = cancel_token.clone();
-        let handle = tokio::spawn(async move {
-            if ctrl_c().await.is_ok() {
-                cancel_token_interrupt.cancel();
-            }
-        });
-        let _drop_handle = AbortOnDropHandle::new(handle);
-
         let mut stream = self
             .agent
             .reply(
@@ -1461,10 +1718,13 @@ impl CliSession {
         let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
         let mut prompted_credits_urls: HashSet<String> = HashSet::new();
         let mut thinking_header_shown = false;
+        let mut group_header_shown = false;
         let run_started = Instant::now();
         let mut first_token_at: Option<Instant> = None;
         let mut last_usage: Option<ProviderUsage> = None;
 
+        self.streaming
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         use futures::StreamExt;
         loop {
             tokio::select! {
@@ -1589,7 +1849,7 @@ impl CliSession {
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 } else if !is_json_mode {
-                                    output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, self.debug);
+                                    output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, &mut group_header_shown, self.debug);
                                     maybe_open_credits_top_up_url(
                                         &message,
                                         interactive,
@@ -1598,8 +1858,9 @@ impl CliSession {
                                 }
                             }
                         }
-                        Some(Ok(AgentEvent::Usage(usage))) => {
-                            last_usage = Some(usage);
+                        Some(Ok(AgentEvent::Usage(_usage))) => {
+                            last_usage = Some(_usage);
+                            let _ = self.display_context_usage().await;
                         }
                         Some(Ok(AgentEvent::MessageUsage { .. })) => {}
                         Some(Ok(AgentEvent::McpNotification((extension_id, notification)))) => {
@@ -1611,6 +1872,7 @@ impl CliSession {
                                 interactive,
                                 is_json_mode,
                                 self.debug,
+                                &self.active_subagents,
                             );
                         }
                         Some(Ok(AgentEvent::HistoryReplaced(updated_conversation))) => {
@@ -1645,8 +1907,15 @@ impl CliSession {
             }
         }
 
+        self.streaming
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
         if !is_json_mode && !is_stream_json_mode {
             output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+            if group_header_shown {
+                println!();
+            }
+            output::notify_response_complete();
         }
 
         if is_json_mode {
@@ -1960,7 +2229,21 @@ impl CliSession {
             Ok(metadata) => {
                 let total_tokens = metadata.usage.total_tokens.unwrap_or(0) as usize;
 
-                output::display_context_usage(total_tokens, context_limit);
+                let started_at = self
+                    .session_started_at
+                    .unwrap_or_else(std::time::Instant::now);
+                let (response_started, last_response_duration) = *self.response_state.lock().await;
+                let subagent_count = self
+                    .active_subagents
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                output::render_context_bar(
+                    started_at,
+                    response_started,
+                    last_response_duration,
+                    total_tokens,
+                    context_limit,
+                    subagent_count,
+                );
 
                 if show_cost {
                     output::display_cost_usage(
@@ -1971,7 +2254,21 @@ impl CliSession {
                 }
             }
             Err(_) => {
-                output::display_context_usage(0, context_limit);
+                let started_at = self
+                    .session_started_at
+                    .unwrap_or_else(std::time::Instant::now);
+                let (response_started, last_response_duration) = *self.response_state.lock().await;
+                let subagent_count = self
+                    .active_subagents
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                output::render_context_bar(
+                    started_at,
+                    response_started,
+                    last_response_duration,
+                    0,
+                    context_limit,
+                    subagent_count,
+                );
             }
         }
 
@@ -2040,8 +2337,7 @@ impl CliSession {
                         }
 
                         output::show_thinking();
-                        self.process_agent_response(true, CancellationToken::default())
-                            .await?;
+                        self.process_agent_response_interruptible(true).await?;
                         output::hide_thinking();
                     }
                 }
@@ -2341,6 +2637,7 @@ fn handle_mcp_notification(
     interactive: bool,
     is_json_mode: bool,
     debug: bool,
+    active_subagents: &std::sync::atomic::AtomicUsize,
 ) {
     match notification {
         ServerNotification::LoggingMessageNotification(log_notif) => {
@@ -2389,6 +2686,19 @@ fn handle_mcp_notification(
 
             let (formatted, subagent_id, notif_type) =
                 format_logging_notification(&log_notif.params.data, debug);
+
+            match notif_type.as_deref() {
+                Some("subagent_created") => {
+                    active_subagents.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Some("completed") | Some("terminated") => {
+                    let prev = active_subagents.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    if prev == 0 {
+                        active_subagents.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                _ => {}
+            }
 
             if is_stream_json_mode {
                 emit_stream_event(&StreamEvent::Notification {

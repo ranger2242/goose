@@ -225,6 +225,10 @@ pub fn get_input(
     }
 }
 
+pub fn handle_slash_command_pub(input: &str) -> Option<InputResult> {
+    handle_slash_command(input)
+}
+
 fn handle_slash_command(input: &str) -> Option<InputResult> {
     let input = input.trim();
 
@@ -544,6 +548,213 @@ fn print_editor_help() {
   When goose_prompt_editor is set, the editor is used for every prompt by default.
   To use inline prompts with on-demand /edit: goose configure set goose_prompt_editor_always false"
     );
+}
+
+pub enum ConcurrentInputEvent {
+    Message(String),
+    Exit,
+    Interrupt,
+}
+
+pub fn spawn_concurrent_input(
+    tx: std::sync::mpsc::Sender<ConcurrentInputEvent>,
+    queued_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    interrupt_token: std::sync::Arc<std::sync::Mutex<tokio_util::sync::CancellationToken>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let term = console::Term::stdout();
+
+        let mut buffer = String::new();
+        let mut cursor: usize = 0;
+        let mut history: Vec<String> = Vec::new();
+        let mut history_idx: Option<usize> = None;
+        let mut saved_buffer: String = String::new();
+        let mut last_ctrl_c: Option<std::time::Instant> = None;
+
+        super::output::render_input_line(&buffer, cursor, 0);
+
+        loop {
+            let key = match term.read_key_raw() {
+                Ok(k) => k,
+                Err(_) => break,
+            };
+
+            match key {
+                console::Key::Char('\r') | console::Key::Enter => {
+                    let line = buffer.trim().to_string();
+                    buffer.clear();
+                    cursor = 0;
+                    history_idx = None;
+
+                    if line.is_empty() {
+                        super::output::render_input_line(&buffer, cursor, 0);
+                        continue;
+                    }
+
+                    if line.eq_ignore_ascii_case("exit") || line.eq_ignore_ascii_case("quit") {
+                        let _ = tx.send(ConcurrentInputEvent::Exit);
+                        break;
+                    }
+
+                    history.push(line.clone());
+
+                    let count = queued_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    super::output::render_input_line(&buffer, cursor, count);
+                    let _ = tx.send(ConcurrentInputEvent::Message(line));
+                }
+                console::Key::Char('\x03') => {
+                    let now = std::time::Instant::now();
+                    let double_press = last_ctrl_c
+                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1));
+                    if double_press {
+                        let _ = tx.send(ConcurrentInputEvent::Exit);
+                        break;
+                    }
+                    last_ctrl_c = Some(now);
+                    if buffer.is_empty() {
+                        if let Ok(guard) = interrupt_token.lock() {
+                            guard.cancel();
+                        }
+                        let _ = tx.send(ConcurrentInputEvent::Interrupt);
+                    } else {
+                        buffer.clear();
+                        cursor = 0;
+                        history_idx = None;
+                    }
+                    super::output::render_input_line(&buffer, cursor, 0);
+                }
+                console::Key::Char('\x04') => {
+                    if buffer.is_empty() {
+                        let _ = tx.send(ConcurrentInputEvent::Exit);
+                        break;
+                    }
+                }
+                console::Key::Char('\x0a') => {
+                    let byte_idx = buffer
+                        .char_indices()
+                        .nth(cursor)
+                        .map(|(i, _)| i)
+                        .unwrap_or(buffer.len());
+                    buffer.insert(byte_idx, '\n');
+                    cursor += 1;
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::Char(c) if (c as u32) < 0x20 => {}
+                console::Key::Char(c) => {
+                    let byte_idx = buffer
+                        .char_indices()
+                        .nth(cursor)
+                        .map(|(i, _)| i)
+                        .unwrap_or(buffer.len());
+                    buffer.insert(byte_idx, c);
+                    cursor += 1;
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::Backspace => {
+                    if cursor > 0 {
+                        let prev = buffer.chars().nth(cursor - 1).unwrap();
+                        let prev_len = prev.len_utf8();
+                        let byte_idx = buffer
+                            .char_indices()
+                            .nth(cursor - 1)
+                            .map(|(i, _)| i)
+                            .unwrap();
+                        buffer.replace_range(byte_idx..byte_idx + prev_len, "");
+                        cursor -= 1;
+                    }
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::Del => {
+                    if cursor < buffer.chars().count() {
+                        let next = buffer.chars().nth(cursor).unwrap();
+                        let next_len = next.len_utf8();
+                        let byte_idx = buffer.char_indices().nth(cursor).map(|(i, _)| i).unwrap();
+                        buffer.replace_range(byte_idx..byte_idx + next_len, "");
+                    }
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::ArrowLeft => {
+                    if cursor > 0 {
+                        cursor -= 1;
+                    }
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::ArrowRight => {
+                    if cursor < buffer.chars().count() {
+                        cursor += 1;
+                    }
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::Home => {
+                    cursor = 0;
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::End => {
+                    cursor = buffer.chars().count();
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::ArrowUp => {
+                    if history.is_empty() {
+                        continue;
+                    }
+                    if history_idx.is_none() {
+                        saved_buffer = buffer.clone();
+                        history_idx = Some(history.len() - 1);
+                    } else if let Some(idx) = history_idx {
+                        if idx > 0 {
+                            history_idx = Some(idx - 1);
+                        }
+                    }
+                    if let Some(idx) = history_idx {
+                        buffer = history[idx].clone();
+                        cursor = buffer.chars().count();
+                    }
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::ArrowDown => {
+                    match history_idx {
+                        Some(idx) => {
+                            if idx + 1 >= history.len() {
+                                history_idx = None;
+                                buffer = saved_buffer.clone();
+                            } else {
+                                history_idx = Some(idx + 1);
+                                buffer = history[idx + 1].clone();
+                            }
+                        }
+                        None => {}
+                    }
+                    cursor = buffer.chars().count();
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                console::Key::Escape => {
+                    if !buffer.is_empty() {
+                        buffer.clear();
+                        cursor = 0;
+                        history_idx = None;
+                    } else if let Ok(guard) = interrupt_token.lock() {
+                        guard.cancel();
+                    }
+                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
+                    super::output::render_input_line(&buffer, cursor, count);
+                }
+                _ => {}
+            }
+        }
+
+        let _ = term;
+        super::output::clear_input_line();
+    })
 }
 
 #[cfg(test)]
