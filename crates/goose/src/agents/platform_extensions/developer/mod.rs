@@ -9,7 +9,7 @@ use crate::agents::mcp_client::{Error, McpClientTrait};
 use crate::agents::ToolCallContext;
 use anyhow::Result;
 use async_trait::async_trait;
-use edit::{EditTools, FileEditParams, FileWriteParams};
+use edit::{EditTools, FileEditParams, FileReadParams, FileWriteParams};
 use image::{ImageReadParams, ImageTool};
 use indoc::indoc;
 use rmcp::model::{
@@ -17,6 +17,7 @@ use rmcp::model::{
     ListToolsResult, ServerCapabilities, TextContent, Tool, ToolAnnotations,
 };
 use schemars::{schema_for, JsonSchema};
+use serde::Deserialize;
 use serde_json::Value;
 use shell::{shell_display_name, ShellOutput, ShellParams, ShellTool};
 use std::sync::Arc;
@@ -25,10 +26,92 @@ use tree::{TreeParams, TreeTool};
 
 pub static EXTENSION_NAME: &str = "developer";
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AskUserQuestionParams {
+    /// The question to ask the user.
+    pub question: String,
+    /// List of predefined options the user can select from by pressing a number key.
+    pub options: Vec<String>,
+}
+
 fn visible_text(text: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(
         TextContent::new(text).with_annotations(Annotations::default().with_priority(0.0)),
     )
+}
+
+fn ask_user_question(params: AskUserQuestionParams) -> CallToolResult {
+    use std::io::{BufRead, IsTerminal, Read, Write};
+
+    if !std::io::stdin().is_terminal() {
+        return CallToolResult::success(vec![visible_text(
+            "Question asked in non-interactive mode. No response received.",
+        )]);
+    }
+
+    let reset = "\x1b[0m";
+    let dim = "\x1b[38;2;120;125;140m";
+    let yellow = "\x1b[38;2;255;206;71m";
+    let green = "\x1b[38;2;95;175;120m";
+    let fg = "\x1b[38;2;200;202;210m";
+    let bg = "\x1b[48;2;42;44;52m";
+
+    print!("\n");
+    println!("{}{}? {}{}", bg, yellow, params.question, reset);
+
+    let option_count = params.options.len();
+    for (i, opt) in params.options.iter().enumerate() {
+        let num = format!("{}", i + 1);
+        println!(
+            "{}  {}{}{}.{} {}{}{}",
+            bg, green, num, reset, bg, fg, opt, reset
+        );
+    }
+    let custom_label = format!("{}", option_count + 1);
+    println!(
+        "{}  {}{}{}.{} {}{}{}",
+        bg, dim, custom_label, reset, bg, dim, "Type your own response", reset
+    );
+    println!("{}{}{}", bg, " ".repeat(60), reset);
+
+    let _ = std::io::stdout().flush();
+
+    let mut first_char = [0u8; 1];
+    let response = match std::io::stdin().read(&mut first_char) {
+        Ok(_) if first_char[0].is_ascii_digit() => {
+            let n = (first_char[0] - b'0') as usize;
+            if n >= 1 && n <= option_count {
+                params.options[n - 1].clone()
+            } else if n == option_count + 1 {
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+                line.trim().to_string()
+            } else {
+                String::new()
+            }
+        }
+        _ => {
+            let mut line = String::new();
+            if !first_char[0].is_ascii_whitespace() && first_char[0] != 0 {
+                line.push(first_char[0] as char);
+            }
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            line.trim().to_string()
+        }
+    };
+
+    for _ in 0..(option_count + 3) {
+        print!("\x1b[1A\x1b[2K");
+    }
+    let _ = std::io::stdout().flush();
+
+    if response.is_empty() {
+        println!("{}{}(no response){}", dim, " ", reset);
+        CallToolResult::success(vec![visible_text("(no response)")])
+    } else {
+        println!("{}{}› {}{}{}", bg, dim, fg, response, reset);
+        CallToolResult::success(vec![visible_text(response)])
+    }
 }
 
 pub struct DeveloperClient {
@@ -69,6 +152,12 @@ fn developer_instructions() -> &'static str {
             Use write and edit to efficiently make changes. Test and verify as appropriate.
 
             When running Python scripts or commands, always use `python3` instead of `python`.
+
+            When you need to ask the user a question or need them to make a decision, use the
+            ask_user_question tool. It presents a selection toolbar where the user can press a
+            number key to pick an option or type their own custom response. Always provide
+            meaningful options that cover the likely choices. Do not ask questions via plain
+            text — use the tool instead so the user gets a clean selection UI.
         "}
     }
 }
@@ -107,6 +196,18 @@ impl DeveloperClient {
 
     pub(crate) fn get_tools() -> Vec<Tool> {
         vec![
+            Tool::new(
+                "read".to_string(),
+                "Read the contents of a file. Supports reading from a specific line number with an optional line limit.".to_string(),
+                Self::schema::<FileReadParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Read".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
             Tool::new(
                 "write".to_string(),
                 "Create a new file or overwrite an existing file. Creates parent directories if needed.".to_string(),
@@ -175,6 +276,18 @@ impl DeveloperClient {
                 Some(true),
                 Some(true),
             )),
+            Tool::new(
+                "ask_user_question".to_string(),
+                "Ask the user a question with predefined options. The user can press a number key to select an option or type their own custom response. Use this instead of asking questions in plain text.".to_string(),
+                Self::schema::<AskUserQuestionParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Ask User".to_string()),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(false),
+            )),
         ]
     }
 }
@@ -204,6 +317,12 @@ impl McpClientTrait for DeveloperClient {
     ) -> Result<CallToolResult, Error> {
         let working_dir = ctx.working_dir.as_deref();
         match name {
+            "read" => match Self::parse_args::<FileReadParams>(arguments) {
+                Ok(params) => Ok(self.edit_tools.file_read_with_cwd(params, working_dir)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
             "shell" => match Self::parse_args::<ShellParams>(arguments) {
                 Ok(params) => Ok(self
                     .shell_tool
@@ -244,6 +363,12 @@ impl McpClientTrait for DeveloperClient {
                     "Error: {error}"
                 ))])),
             },
+            "ask_user_question" => match Self::parse_args::<AskUserQuestionParams>(arguments) {
+                Ok(params) => Ok(ask_user_question(params)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
             _ => Ok(CallToolResult::error(vec![visible_text(format!(
                 "Error: Unknown tool: {name}"
             ))])),
@@ -270,7 +395,18 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
 
-        assert_eq!(names, vec!["write", "edit", "shell", "tree", "read_image"]);
+        assert_eq!(
+            names,
+            vec![
+                "read",
+                "write",
+                "edit",
+                "shell",
+                "tree",
+                "read_image",
+                "ask_user_question"
+            ]
+        );
     }
 
     #[test]

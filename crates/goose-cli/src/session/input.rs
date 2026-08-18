@@ -558,10 +558,17 @@ pub enum ConcurrentInputEvent {
 
 pub fn spawn_concurrent_input(
     tx: std::sync::mpsc::Sender<ConcurrentInputEvent>,
-    queued_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _queued_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     interrupt_token: std::sync::Arc<std::sync::Mutex<tokio_util::sync::CancellationToken>>,
+    response_state: std::sync::Arc<
+        std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>,
+    >,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+        }
+
         let term = console::Term::stdout();
 
         let mut buffer = String::new();
@@ -571,7 +578,7 @@ pub fn spawn_concurrent_input(
         let mut saved_buffer: String = String::new();
         let mut last_ctrl_c: Option<std::time::Instant> = None;
 
-        super::output::render_input_line(&buffer, cursor, 0);
+        super::output::render_input_line(&buffer, cursor, 0, &response_state);
 
         loop {
             let key = match term.read_key_raw() {
@@ -587,7 +594,7 @@ pub fn spawn_concurrent_input(
                     history_idx = None;
 
                     if line.is_empty() {
-                        super::output::render_input_line(&buffer, cursor, 0);
+                        super::output::render_input_line(&buffer, cursor, 0, &response_state);
                         continue;
                     }
 
@@ -598,11 +605,12 @@ pub fn spawn_concurrent_input(
 
                     history.push(line.clone());
 
-                    let count = queued_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    super::output::render_input_line(&buffer, cursor, count);
+                    super::output::add_queued_message(&line);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                     let _ = tx.send(ConcurrentInputEvent::Message(line));
                 }
-                console::Key::Char('\x03') => {
+                console::Key::Char('\x03') | console::Key::CtrlC => {
                     let now = std::time::Instant::now();
                     let double_press = last_ctrl_c
                         .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1));
@@ -621,7 +629,7 @@ pub fn spawn_concurrent_input(
                         cursor = 0;
                         history_idx = None;
                     }
-                    super::output::render_input_line(&buffer, cursor, 0);
+                    super::output::render_input_line(&buffer, cursor, 0, &response_state);
                 }
                 console::Key::Char('\x04') => {
                     if buffer.is_empty() {
@@ -637,8 +645,8 @@ pub fn spawn_concurrent_input(
                         .unwrap_or(buffer.len());
                     buffer.insert(byte_idx, '\n');
                     cursor += 1;
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::Char(c) if (c as u32) < 0x20 => {}
                 console::Key::Char(c) => {
@@ -649,8 +657,8 @@ pub fn spawn_concurrent_input(
                         .unwrap_or(buffer.len());
                     buffer.insert(byte_idx, c);
                     cursor += 1;
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::Backspace => {
                     if cursor > 0 {
@@ -664,8 +672,8 @@ pub fn spawn_concurrent_input(
                         buffer.replace_range(byte_idx..byte_idx + prev_len, "");
                         cursor -= 1;
                     }
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::Del => {
                     if cursor < buffer.chars().count() {
@@ -674,32 +682,32 @@ pub fn spawn_concurrent_input(
                         let byte_idx = buffer.char_indices().nth(cursor).map(|(i, _)| i).unwrap();
                         buffer.replace_range(byte_idx..byte_idx + next_len, "");
                     }
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::ArrowLeft => {
                     if cursor > 0 {
                         cursor -= 1;
                     }
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::ArrowRight => {
                     if cursor < buffer.chars().count() {
                         cursor += 1;
                     }
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::Home => {
                     cursor = 0;
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::End => {
                     cursor = buffer.chars().count();
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::ArrowUp => {
                     if history.is_empty() {
@@ -717,8 +725,8 @@ pub fn spawn_concurrent_input(
                         buffer = history[idx].clone();
                         cursor = buffer.chars().count();
                     }
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::ArrowDown => {
                     match history_idx {
@@ -734,8 +742,8 @@ pub fn spawn_concurrent_input(
                         None => {}
                     }
                     cursor = buffer.chars().count();
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 console::Key::Escape => {
                     if !buffer.is_empty() {
@@ -745,8 +753,8 @@ pub fn spawn_concurrent_input(
                     } else if let Ok(guard) = interrupt_token.lock() {
                         guard.cancel();
                     }
-                    let count = queued_count.load(std::sync::atomic::Ordering::Relaxed);
-                    super::output::render_input_line(&buffer, cursor, count);
+                    let count = super::output::queued_message_count();
+                    super::output::render_input_line(&buffer, cursor, count, &response_state);
                 }
                 _ => {}
             }
@@ -754,6 +762,9 @@ pub fn spawn_concurrent_input(
 
         let _ = term;
         super::output::clear_input_line();
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
     })
 }
 

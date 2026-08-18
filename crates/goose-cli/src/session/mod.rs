@@ -214,7 +214,7 @@ pub struct CliSession {
     streaming: Arc<AtomicBool>,
     session_started_at: Option<std::time::Instant>,
     response_state:
-        Arc<tokio::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>>,
+        Arc<std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>>,
     active_subagents: Arc<std::sync::atomic::AtomicUsize>,
     interrupt_token: Arc<std::sync::Mutex<CancellationToken>>,
 }
@@ -336,7 +336,7 @@ impl CliSession {
             stats,
             streaming: Arc::new(AtomicBool::new(false)),
             session_started_at: None,
-            response_state: Arc::new(tokio::sync::Mutex::new((None, None))),
+            response_state: Arc::new(std::sync::Mutex::new((None, None))),
             active_subagents: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             interrupt_token: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
         }
@@ -543,7 +543,7 @@ impl CliSession {
     ) -> Result<()> {
         let cancel_token = cancel_token.clone();
         self.push_message(message);
-        *self.response_state.lock().await = (Some(std::time::Instant::now()), None);
+        *self.response_state.lock().unwrap() = (Some(std::time::Instant::now()), None);
         self.process_agent_response(interactive, cancel_token)
             .await?;
         Ok(())
@@ -590,16 +590,14 @@ impl CliSession {
         );
 
         let (input_tx, input_rx) = std::sync::mpsc::channel::<input::ConcurrentInputEvent>();
-        let queued_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let input_handle = input::spawn_concurrent_input(
             input_tx.clone(),
-            queued_count.clone(),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             self.interrupt_token.clone(),
+            self.response_state.clone(),
         );
 
-        let result = self
-            .run_interactive_inner(prompt, input_rx, queued_count.clone())
-            .await;
+        let result = self.run_interactive_inner(prompt, input_rx).await;
 
         drop(input_tx);
         refresh_token.cancel();
@@ -621,7 +619,7 @@ impl CliSession {
         cancel: CancellationToken,
         started_at: std::time::Instant,
         response_state: Arc<
-            tokio::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>,
+            std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>,
         >,
         active_subagents: Arc<std::sync::atomic::AtomicUsize>,
     ) -> tokio::task::JoinHandle<()> {
@@ -651,8 +649,7 @@ impl CliSession {
 
                 let current_size = output::terminal_size();
                 if current_size != last_size {
-                    output::teardown_context_bar();
-                    output::setup_context_bar();
+                    output::handle_resize();
                     last_size = current_size;
                 }
 
@@ -681,16 +678,13 @@ impl CliSession {
                 };
 
                 let total_tokens = session.usage.total_tokens.unwrap_or(0) as usize;
-                let (response_started, last_response_duration) = *response_state.lock().await;
                 let subagent_count = active_subagents.load(std::sync::atomic::Ordering::Relaxed);
-                output::render_top_bar();
                 output::render_context_bar(
                     started_at,
-                    response_started,
-                    last_response_duration,
                     total_tokens,
                     context_limit,
                     subagent_count,
+                    &response_state,
                 );
                 output::render_model_info_bar(
                     &provider_name,
@@ -705,7 +699,6 @@ impl CliSession {
         &mut self,
         prompt: Option<String>,
         input_rx: std::sync::mpsc::Receiver<input::ConcurrentInputEvent>,
-        queued_count: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<()> {
         if let Some(prompt) = prompt {
             let msg = Message::user().with_text(&prompt);
@@ -733,8 +726,8 @@ impl CliSession {
                     continue;
                 }
                 input::ConcurrentInputEvent::Message(content) => {
-                    queued_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    output::render_input_line("", 0, 0);
+                    output::pop_queued_message();
+                    output::render_input_line("", 0, 0, &self.response_state);
 
                     if content.trim().is_empty() {
                         continue;
@@ -775,63 +768,46 @@ impl CliSession {
                             .await?;
                     }
 
-                    while let Ok(next) = input_rx.try_recv() {
-                        match next {
-                            input::ConcurrentInputEvent::Exit => {
-                                return Ok(());
-                            }
-                            input::ConcurrentInputEvent::Interrupt => {
-                                continue;
-                            }
-                            input::ConcurrentInputEvent::Message(msg) => {
-                                queued_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                                output::render_input_line("", 0, 0);
+                    while let Some(msg) = output::pop_queued_message() {
+                        output::render_input_line("", 0, 0, &self.response_state);
 
-                                if msg.trim().is_empty() {
-                                    continue;
-                                }
+                        if msg.trim().is_empty() {
+                            continue;
+                        }
 
-                                if msg.starts_with('/') {
-                                    if let Some(result) = input::handle_slash_command_pub(&msg) {
-                                        match result {
-                                            InputResult::Exit => return Ok(()),
-                                            InputResult::Retry => continue,
-                                            _ => {
-                                                let conversation_strings: Vec<String> = self
-                                                    .messages
-                                                    .user_visible_messages()
-                                                    .iter()
-                                                    .map(|m| {
-                                                        let role = match m.role {
-                                                            rmcp::model::Role::User => "User",
-                                                            rmcp::model::Role::Assistant => {
-                                                                "Assistant"
-                                                            }
-                                                        };
-                                                        format!(
-                                                            "## {}: {}",
-                                                            role,
-                                                            m.as_concat_text()
-                                                        )
-                                                    })
-                                                    .collect();
-                                                self.handle_input(
-                                                    result,
-                                                    &history_manager,
-                                                    &conversation_strings,
-                                                )
-                                                .await?;
-                                            }
-                                        }
-                                    } else {
-                                        self.handle_message_input_simple(&msg, &history_manager)
-                                            .await?;
-                                    }
-                                } else {
-                                    self.handle_message_input_simple(&msg, &history_manager)
+                        if msg.starts_with('/') {
+                            if let Some(result) = input::handle_slash_command_pub(&msg) {
+                                match result {
+                                    InputResult::Exit => return Ok(()),
+                                    InputResult::Retry => continue,
+                                    _ => {
+                                        let conversation_strings: Vec<String> = self
+                                            .messages
+                                            .user_visible_messages()
+                                            .iter()
+                                            .map(|m| {
+                                                let role = match m.role {
+                                                    rmcp::model::Role::User => "User",
+                                                    rmcp::model::Role::Assistant => "Assistant",
+                                                };
+                                                format!("## {}: {}", role, m.as_concat_text())
+                                            })
+                                            .collect();
+                                        self.handle_input(
+                                            result,
+                                            &history_manager,
+                                            &conversation_strings,
+                                        )
                                         .await?;
+                                    }
                                 }
+                            } else {
+                                self.handle_message_input_simple(&msg, &history_manager)
+                                    .await?;
                             }
+                        } else {
+                            self.handle_message_input_simple(&msg, &history_manager)
+                                .await?;
                         }
                     }
                 }
@@ -975,13 +951,13 @@ impl CliSession {
                 output::show_thinking();
                 let start_time = Instant::now();
                 {
-                    let mut state = self.response_state.lock().await;
+                    let mut state = self.response_state.lock().unwrap();
                     state.0 = Some(std::time::Instant::now());
                     state.1 = None;
                 }
                 self.process_agent_response_interruptible(true).await?;
                 {
-                    let mut state = self.response_state.lock().await;
+                    let mut state = self.response_state.lock().unwrap();
                     state.1 = Some(start_time.elapsed());
                     state.0 = None;
                 }
@@ -1018,13 +994,13 @@ impl CliSession {
                 output::show_thinking();
                 let start_time = Instant::now();
                 {
-                    let mut state = self.response_state.lock().await;
+                    let mut state = self.response_state.lock().unwrap();
                     state.0 = Some(std::time::Instant::now());
                     state.1 = None;
                 }
                 self.process_agent_response_interruptible(true).await?;
                 {
-                    let mut state = self.response_state.lock().await;
+                    let mut state = self.response_state.lock().unwrap();
                     state.1 = Some(start_time.elapsed());
                     state.0 = None;
                 }
@@ -1682,6 +1658,7 @@ impl CliSession {
             let mut guard = self.interrupt_token.lock().unwrap();
             *guard = cancel_token.clone();
         }
+        output::position_cursor_for_response();
         self.process_agent_response(interactive, cancel_token).await
     }
 
@@ -2232,17 +2209,15 @@ impl CliSession {
                 let started_at = self
                     .session_started_at
                     .unwrap_or_else(std::time::Instant::now);
-                let (response_started, last_response_duration) = *self.response_state.lock().await;
                 let subagent_count = self
                     .active_subagents
                     .load(std::sync::atomic::Ordering::Relaxed);
                 output::render_context_bar(
                     started_at,
-                    response_started,
-                    last_response_duration,
                     total_tokens,
                     context_limit,
                     subagent_count,
+                    &self.response_state,
                 );
 
                 if show_cost {
@@ -2257,17 +2232,15 @@ impl CliSession {
                 let started_at = self
                     .session_started_at
                     .unwrap_or_else(std::time::Instant::now);
-                let (response_started, last_response_duration) = *self.response_state.lock().await;
                 let subagent_count = self
                     .active_subagents
                     .load(std::sync::atomic::Ordering::Relaxed);
                 output::render_context_bar(
                     started_at,
-                    response_started,
-                    last_response_duration,
                     0,
                     context_limit,
                     subagent_count,
+                    &self.response_state,
                 );
             }
         }
@@ -3042,12 +3015,14 @@ async fn get_reasoner(
 /// Shows seconds if less than 60, otherwise shows minutes:seconds
 fn format_elapsed_time(duration: std::time::Duration) -> String {
     let total_secs = duration.as_secs();
-    if total_secs < 60 {
-        format!("{:.2}s", duration.as_secs_f64())
-    } else {
+    if total_secs >= 60 {
         let minutes = total_secs / 60;
         let seconds = total_secs % 60;
         format!("{}m {:02}s", minutes, seconds)
+    } else if total_secs > 0 {
+        format!("{:.2}s", duration.as_secs_f64())
+    } else {
+        format!("{}ms", duration.as_millis())
     }
 }
 
@@ -3204,11 +3179,11 @@ mod tests {
     fn test_format_elapsed_time_edge_cases() {
         // Test zero duration
         let duration = Duration::from_secs(0);
-        assert_eq!(format_elapsed_time(duration), "0.00s");
+        assert_eq!(format_elapsed_time(duration), "0ms");
 
         // Test very small duration (1 millisecond)
         let duration = Duration::from_millis(1);
-        assert_eq!(format_elapsed_time(duration), "0.00s");
+        assert_eq!(format_elapsed_time(duration), "1ms");
 
         // Test fractional seconds are truncated for minute display
         // 60.5 seconds should still show as 1m 00s (not 1m 00.5s)

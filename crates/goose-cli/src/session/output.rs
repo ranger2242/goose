@@ -323,7 +323,7 @@ fn print_assistant_group_header() {
     let reset = "\x1b[0m";
     let term_width = console::Term::stdout()
         .size_checked()
-        .map(|(w, _)| w as usize)
+        .map(|(_h, w)| w as usize)
         .unwrap_or(80);
     let visible_len = "shuckie ›".chars().count();
     let pad = " ".repeat(term_width.saturating_sub(visible_len));
@@ -675,11 +675,13 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
             let base_name = parts.tool_name;
             match base_name {
                 name if is_shell_tool_name(name) => render_shell_request(call, debug),
+                name if is_inline_tool_name(name) => render_inline_request(call, debug),
                 name if is_file_tool_name(name) => render_text_editor_request(call, debug),
                 "execute_typescript" | "execute_code" => render_execute_code_request(call, debug),
                 "delegate" => render_delegate_request(call, debug),
                 "subagent" => render_delegate_request(call, debug),
-                "todo__write" => render_todo_request(call, debug),
+                "todo_write" => render_todo_request(call, debug),
+                "ask_user_question" => render_ask_user_question_request(call, debug),
                 "load" => {}
                 _ => render_default_request(call, debug),
             }
@@ -735,37 +737,77 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
             }
         }
         Err(e) => {
-            println!("{} {}", TREE_ANGLE, style(e.to_string()).red().dim());
+            let err_text = e.to_string();
+            let visible_len = 2 + err_text.chars().count();
+            let width = Term::stdout()
+                .size_checked()
+                .map(|(_, w)| w as usize)
+                .unwrap_or(80);
+            let pad = " ".repeat(width.saturating_sub(visible_len));
+            println!(
+                "{}{} {}{}{}",
+                TOOL_RESPONSE_BG,
+                TREE_ANGLE,
+                style(&err_text).red().dim(),
+                pad,
+                "\x1b[0m"
+            );
         }
     }
 
     if let Some(dur) = elapsed {
         let time_color = "\x1b[38;2;120;125;140m";
         let reset = "\x1b[0m";
-        println!("  {}⏱ {}{}", time_color, format_runtime(dur), reset);
+        let time_text = format!("⏱ {}", format_runtime(dur));
+        let visible_len = 2 + time_text.chars().count();
+        let width = Term::stdout()
+            .size_checked()
+            .map(|(_, w)| w as usize)
+            .unwrap_or(80);
+        let pad = " ".repeat(width.saturating_sub(visible_len));
+        println!(
+            "{}{} {}{}{}{}",
+            TOOL_RESPONSE_BG, TREE_ANGLE, time_color, time_text, pad, reset
+        );
+        println!();
     }
 }
 
 pub(super) fn sanitize_terminal_line(line: &str) -> String {
-    strip_str(line)
+    let stripped: String = strip_str(line)
         .flat_map(str::chars)
         .filter(|character| *character == '\t' || !character.is_control())
-        .collect()
+        .collect();
+    ANSI_RE.replace_all(&stripped, "").to_string()
 }
 
 fn print_tool_output_line(line: &str, is_last: bool) {
     let sanitized = sanitize_terminal_line(line);
     let colored = color_json_line(&color_quotes(&color_paths(&color_urls(&sanitized))));
-    if is_last {
-        println!("{} {}", TREE_ANGLE, colored);
-    } else {
-        println!("{} {}", TREE_PIPE, colored);
-    }
+    let tree = if is_last { TREE_ANGLE } else { TREE_PIPE };
+    let visible_len = 1 + 1 + sanitized.chars().count();
+    let width = Term::stdout()
+        .size_checked()
+        .map(|(_, w)| w as usize)
+        .unwrap_or(80);
+    let pad = " ".repeat(width.saturating_sub(visible_len));
+    println!(
+        "{}{} {}{}{}",
+        TOOL_RESPONSE_BG, tree, colored, pad, "\x1b[0m"
+    );
 }
 
 fn print_tool_output(text: &str) {
+    let width = Term::stdout()
+        .size_checked()
+        .map(|(_, w)| w as usize)
+        .unwrap_or(80);
     if text.is_empty() {
-        println!("{} (no output)", TREE_ANGLE);
+        let pad = " ".repeat(width.saturating_sub(14));
+        println!(
+            "{}{} (no output){}{}",
+            TOOL_RESPONSE_BG, TREE_ANGLE, pad, "\x1b[0m"
+        );
         return;
     }
     if !std::io::stdout().is_terminal() {
@@ -781,7 +823,11 @@ fn print_tool_output(text: &str) {
     };
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
-        println!("{} (no output)", TREE_ANGLE);
+        let pad = " ".repeat(width.saturating_sub(14));
+        println!(
+            "{}{} (no output){}{}",
+            TOOL_RESPONSE_BG, TREE_ANGLE, pad, "\x1b[0m"
+        );
     } else if lines.len() <= max_lines {
         for (idx, line) in lines.iter().enumerate() {
             print_tool_output_line(line, idx == lines.len() - 1);
@@ -792,15 +838,19 @@ fn print_tool_output(text: &str) {
         for line in &lines[..head] {
             print_tool_output_line(line, false);
         }
+        let hidden_msg = format!(
+            "... ({} lines hidden, /toggle to show all)",
+            lines.len() - head - tail
+        );
+        let hidden_visible = 2 + hidden_msg.chars().count();
+        let pad = " ".repeat(width.saturating_sub(hidden_visible));
         println!(
-            "{} {}",
+            "{}{} {}{}{}",
+            TOOL_RESPONSE_BG,
             TREE_PIPE,
-            style(format!(
-                "... ({} lines hidden, /toggle to show all)",
-                lines.len() - head - tail
-            ))
-            .dim()
-            .italic()
+            style(&hidden_msg).dim().italic(),
+            pad,
+            "\x1b[0m"
         );
         for (idx, line) in lines[lines.len() - tail..].iter().enumerate() {
             print_tool_output_line(line, idx == tail - 1);
@@ -810,6 +860,19 @@ fn print_tool_output(text: &str) {
 
 fn is_shell_tool_name(name: &str) -> bool {
     matches!(name, "shell")
+}
+
+fn is_inline_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "tree"
+            | "list_directory"
+            | "list_directory_with_sizes"
+            | "get_file_info"
+            | "search_files"
+            | "directory_tree"
+            | "analyze"
+    )
 }
 
 fn is_file_tool_name(name: &str) -> bool {
@@ -920,45 +983,165 @@ pub fn render_builtin_error(names: &str, error: &str) {
 }
 
 fn render_text_editor_request(call: &CallToolRequestParams, debug: bool) {
-    print_tool_header(call);
+    let parts = ToolNameParts::from(call.name.as_ref());
+    let dot = "\x1b[38;2;95;175;120m\u{23fa}\x1b[0m";
+    let grey = "\x1b[38;2;180;185;195m";
+    let purple = "\x1b[38;2;180;160;220m";
+    let reset = "\x1b[0m";
+    let label = match parts.extension_name {
+        Some(extension_name) => format!(
+            "{}{}{} {}{}{}",
+            grey,
+            parts.tool_name,
+            reset,
+            purple,
+            extension_display_name(extension_name),
+            reset,
+        ),
+        None => format!("{}{}{}", grey, parts.tool_name, reset),
+    };
 
+    println!();
     if let Some(args) = &call.arguments {
-        let has_other_args = args.iter().any(|(k, _)| k != "path");
-        let path_char = if has_other_args {
-            TREE_PIPE
-        } else {
-            TREE_ANGLE
-        };
-
-        if let Some(Value::String(path)) = args.get("path") {
+        let path_val = args.get("path").and_then(|v| v.as_str());
+        if let Some(path) = path_val {
             let display = shorten_path(path, debug);
             println!(
-                "{} {} {}",
-                path_char,
+                "{} {} {} {}",
+                dot,
+                label,
                 style("path").dim(),
                 color_quotes(&color_paths(&color_urls(&display)))
             );
+        } else {
+            println!("{} {}", dot, label);
         }
-
-        if has_other_args {
-            let mut other_args = serde_json::Map::new();
-            for (k, v) in args {
-                if k != "path" {
-                    other_args.insert(k.clone(), v.clone());
-                }
-            }
-            if !other_args.is_empty() {
-                print_params(&Some(other_args), 1, debug);
-            }
-        }
+    } else {
+        println!("{} {}", dot, label);
     }
-    println!();
+}
+
+fn format_shell_params_inline(value: &Option<JsonObject>, _debug: bool) -> String {
+    let Some(json_object) = value else {
+        return String::new();
+    };
+    let entries: Vec<(&String, &Value)> = json_object.iter().collect();
+    let parts: Vec<String> = entries
+        .iter()
+        .map(|(key, val)| {
+            let display = match val {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => "null".to_string(),
+                _ => val.to_string(),
+            };
+            let colored_value = if *key == "command" || *key == "cmd" {
+                color_shell_command(&display)
+            } else {
+                style(display).green().to_string()
+            };
+            format!("{}{}: {}", style(*key).dim(), "", colored_value)
+        })
+        .collect();
+    parts.join(&format!(" {} ", TREE_PIPE))
+}
+
+fn format_shell_extra_params_inline(value: &Option<JsonObject>, _debug: bool) -> String {
+    let Some(json_object) = value else {
+        return String::new();
+    };
+    let entries: Vec<(&String, &Value)> = json_object
+        .iter()
+        .filter(|(key, _)| *key != "command" && *key != "cmd")
+        .collect();
+    if entries.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = entries
+        .iter()
+        .map(|(key, val)| {
+            let display = match val {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => "null".to_string(),
+                _ => val.to_string(),
+            };
+            format!("{}{}: {}", style(*key).dim(), "", style(display).green())
+        })
+        .collect();
+    parts.join(&format!(" {} ", TREE_PIPE))
+}
+
+fn format_inline_params(value: &Option<JsonObject>, _debug: bool) -> String {
+    let Some(json_object) = value else {
+        return String::new();
+    };
+    let entries: Vec<(&String, &Value)> = json_object.iter().collect();
+    let parts: Vec<String> = entries
+        .iter()
+        .map(|(key, val)| {
+            let display = match val {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => "null".to_string(),
+                _ => val.to_string(),
+            };
+            let colored_value = if *key == "path" || *key == "file_path" || *key == "directory" {
+                color_quotes(&color_paths(&color_urls(&display)))
+            } else {
+                style(display).green().to_string()
+            };
+            format!("{}{}: {}", style(*key).dim(), "", colored_value)
+        })
+        .collect();
+    parts.join(&format!(" {} ", TREE_PIPE))
 }
 
 fn render_shell_request(call: &CallToolRequestParams, debug: bool) {
-    print_tool_header(call);
-    print_params(&call.arguments, 1, debug);
+    let parts = ToolNameParts::from(call.name.as_ref());
+    let dot = "\x1b[38;2;95;175;120m\u{23fa}\x1b[0m";
+    let grey = "\x1b[38;2;180;185;195m";
+    let reset = "\x1b[0m";
+    let label = match parts.extension_name {
+        Some(extension_name) => format!(
+            "{}{}{} {}{}{}",
+            grey,
+            parts.tool_name,
+            reset,
+            "\x1b[38;2;180;160;220m",
+            extension_display_name(extension_name),
+            reset,
+        ),
+        None => format!("{}{}{}", grey, parts.tool_name, reset),
+    };
+
+    let command = call
+        .arguments
+        .as_ref()
+        .and_then(|args| args.get("command").or_else(|| args.get("cmd")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let extra_params = format_shell_extra_params_inline(&call.arguments, debug);
+
     println!();
+    println!();
+    if command.is_empty() && extra_params.is_empty() {
+        println!("{} {}", dot, label);
+    } else if extra_params.is_empty() {
+        println!("{} {} {}", dot, label, color_shell_command(command));
+    } else {
+        println!(
+            "{} {} {} {}",
+            dot,
+            label,
+            color_shell_command(command),
+            extra_params
+        );
+    }
 }
 
 fn render_execute_code_request(call: &CallToolRequestParams, debug: bool) {
@@ -1024,26 +1207,202 @@ fn render_execute_code_request(call: &CallToolRequestParams, debug: bool) {
     if code.is_some_and(|_| debug) {
         println!("{}", code.unwrap_or_default());
     }
-
-    println!();
 }
 
 fn render_delegate_request(call: &CallToolRequestParams, debug: bool) {
     print_tool_header(call);
     print_params(&call.arguments, 1, debug);
+}
+
+fn render_ask_user_question_request(call: &CallToolRequestParams, _debug: bool) {
+    let parts = ToolNameParts::from(call.name.as_ref());
+    let dot = "\x1b[38;2;95;175;120m\u{23fa}\x1b[0m";
+    let grey = "\x1b[38;2;180;185;195m";
+    let reset = "\x1b[0m";
+    let label = match parts.extension_name {
+        Some(extension_name) => format!(
+            "{}{}{} {}{}{}",
+            grey,
+            parts.tool_name,
+            reset,
+            "\x1b[38;2;180;160;220m",
+            extension_display_name(extension_name),
+            reset,
+        ),
+        None => format!("{}{}{}", grey, parts.tool_name, reset),
+    };
+
+    let question = call
+        .arguments
+        .as_ref()
+        .and_then(|args| args.get("question"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let options: Vec<String> = call
+        .arguments
+        .as_ref()
+        .and_then(|args| args.get("options"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
     println!();
+    if question.is_empty() && options.is_empty() {
+        println!("{} {}", dot, label);
+    } else if !question.is_empty() && options.is_empty() {
+        println!(
+            "{} {} {}",
+            dot,
+            label,
+            color_quotes(&color_paths(&color_urls(question)))
+        );
+    } else {
+        let opts_str = options
+            .iter()
+            .map(|o| color_quotes(&color_paths(&color_urls(o))))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        println!(
+            "{} {} {} {}",
+            dot,
+            label,
+            color_quotes(&color_paths(&color_urls(question))),
+            style(&format!("[{}]", opts_str)).dim()
+        );
+    }
 }
 
 fn render_todo_request(call: &CallToolRequestParams, _debug: bool) {
-    print_tool_header(call);
-    print_params(&call.arguments, 1, _debug);
+    let dot = "\x1b[38;2;95;175;120m\u{23fa}\x1b[0m";
+    let reset = "\x1b[0m";
+
+    let content = call
+        .arguments
+        .as_ref()
+        .and_then(|args| args.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let items: Vec<&str> = content
+        .lines()
+        .map(|l| l.trim_start())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let count = items.len();
+    let header = format!(
+        "Updated todo list ({} item{})",
+        count,
+        if count == 1 { "" } else { "s" }
+    );
+
     println!();
+    println!(
+        "{} {}",
+        dot,
+        style(&header).true_color(180, 185, 195).bold()
+    );
+
+    if count == 0 {
+        return;
+    }
+
+    let green = "\x1b[38;2;95;175;120m";
+    let yellow = "\x1b[38;2;255;206;71m";
+    let grey = "\x1b[38;2;120;125;140m";
+    let done_text_color = "\x1b[38;2;120;125;140m";
+    let pending_text_color = "\x1b[38;2;200;202;210m";
+    let in_progress_text_color = "\x1b[38;2;255;206;71m";
+
+    for (i, line) in items.iter().enumerate() {
+        let is_last = i == count - 1;
+        let tree = if is_last { TREE_ANGLE } else { TREE_PIPE };
+
+        let (check, text_color, text): (String, &str, String) = if let Some(rest) = line
+            .strip_prefix("- [x]")
+            .or_else(|| line.strip_prefix("- [X]"))
+        {
+            (
+                format!("{}✓{}", green, reset),
+                done_text_color,
+                rest.trim().to_string(),
+            )
+        } else if let Some(rest) = line.strip_prefix("- [~]") {
+            (
+                format!("{}◔{}", yellow, reset),
+                in_progress_text_color,
+                rest.trim().to_string(),
+            )
+        } else if let Some(rest) = line.strip_prefix("- [ ]") {
+            (
+                format!("{}○{}", grey, reset),
+                pending_text_color,
+                rest.trim().to_string(),
+            )
+        } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            (
+                format!("{}○{}", grey, reset),
+                pending_text_color,
+                rest.trim().to_string(),
+            )
+        } else {
+            (
+                format!("{}○{}", grey, reset),
+                pending_text_color,
+                line.to_string(),
+            )
+        };
+
+        let num = format!("{}.", i + 1);
+        let colored_text = color_quotes(&color_paths(&color_urls(&text)));
+        println!(
+            "  {} {} {}{}{}{}",
+            tree,
+            check,
+            grey,
+            num,
+            reset,
+            format!("{}{}{}", text_color, colored_text, reset)
+        );
+    }
+}
+
+fn render_inline_request(call: &CallToolRequestParams, debug: bool) {
+    let parts = ToolNameParts::from(call.name.as_ref());
+    let dot = "\x1b[38;2;95;175;120m\u{23fa}\x1b[0m";
+    let grey = "\x1b[38;2;180;185;195m";
+    let purple = "\x1b[38;2;180;160;220m";
+    let reset = "\x1b[0m";
+    let label = match parts.extension_name {
+        Some(extension_name) => format!(
+            "{}{}{} {}{}{}",
+            grey,
+            parts.tool_name,
+            reset,
+            purple,
+            extension_display_name(extension_name),
+            reset,
+        ),
+        None => format!("{}{}{}", grey, parts.tool_name, reset),
+    };
+
+    let params_str = format_inline_params(&call.arguments, debug);
+    println!();
+    if params_str.is_empty() {
+        println!("{} {}", dot, label);
+    } else {
+        println!("{} {} {}", dot, label, params_str);
+    }
 }
 
 fn render_default_request(call: &CallToolRequestParams, debug: bool) {
     print_tool_header(call);
     print_params(&call.arguments, 1, debug);
-    println!();
 }
 
 fn extension_display_name(name: &str) -> &str {
@@ -1091,7 +1450,6 @@ pub fn render_subagent_tool_call(
     println!();
     println!("{}", tool_header);
     print_params(&arguments.cloned(), 1, debug);
-    println!();
 }
 
 fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
@@ -1138,10 +1496,10 @@ fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
             style(deps_str).dim()
         );
     }
-    println!();
 }
 
 pub fn notify_response_complete() {
+    clear_last_message();
     let _ = std::io::stdout().write_all(b"\x07");
     let _ = std::io::stdout().flush();
     #[cfg(target_os = "linux")]
@@ -1201,8 +1559,20 @@ fn print_tool_header(call: &CallToolRequestParams) {
     println!("{} {}", dot, label);
 }
 
-const TREE_PIPE: &str = "\x1b[38;2;95;175;120m│\x1b[0m";
-const TREE_ANGLE: &str = "\x1b[38;2;95;175;120m└\x1b[0m";
+const TREE_PIPE: &str = "\x1b[38;2;120;125;140m│\x1b[0m";
+const TREE_ANGLE: &str = "\x1b[38;2;120;125;140m└\x1b[0m";
+const TOOL_RESPONSE_BG: &str = "\x1b[48;2;38;40;48m";
+
+static INPUT_WRAP_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PREV_QUEUED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static INPUT_CURSOR_COL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+static MODEL_INFO: std::sync::OnceLock<std::sync::Mutex<(String, String, usize)>> =
+    std::sync::OnceLock::new();
+
+fn model_info_store() -> &'static std::sync::Mutex<(String, String, usize)> {
+    MODEL_INFO.get_or_init(|| std::sync::Mutex::new((String::new(), String::new(), 0)))
+}
 
 // Respect NO_COLOR, as https://crates.io/crates/console already does
 pub fn env_no_color() -> bool {
@@ -1210,21 +1580,80 @@ pub fn env_no_color() -> bool {
     std::env::var_os("NO_COLOR").is_none()
 }
 
-fn print_markdown(content: &str, theme: Theme) {
-    if std::io::stdout().is_terminal() {
-        if let Some((before, table, after)) = extract_markdown_table(content) {
-            if !before.is_empty() {
-                print_markdown_raw(&before, theme);
-            }
-            print_table(&table, theme);
-            if !after.is_empty() {
-                print_markdown(after, theme);
-            }
-        } else {
-            print_markdown_raw(content, theme);
+fn print_markdown(content: &str, _theme: Theme) {
+    if !std::io::stdout().is_terminal() {
+        print!("{}", content);
+        return;
+    }
+    if let Some((before, table, after)) = extract_markdown_table(content) {
+        if !before.is_empty() {
+            print_markdown_custom(&before);
+        }
+        print_table(&table, _theme);
+        if !after.is_empty() {
+            print_markdown(after, _theme);
         }
     } else {
-        print!("{}", content);
+        print_markdown_custom(content);
+    }
+}
+
+fn print_markdown_custom(content: &str) {
+    let reset = "\x1b[0m";
+    let default_code_color = "\x1b[38;2;180;200;140m";
+    let mut in_code_block = false;
+    let mut code_lang = String::new();
+    let mut code_lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if !in_code_block {
+                in_code_block = true;
+                code_lang = trimmed
+                    .trim_start_matches(|c| c == '`' || c == '~')
+                    .trim()
+                    .to_string();
+                code_lines.clear();
+            } else {
+                in_code_block = false;
+                let is_c = is_c_family_lang(&code_lang);
+                for cl in &code_lines {
+                    if is_c {
+                        println!("  {}", color_c_line(cl));
+                    } else {
+                        println!("  {}{}{}", default_code_color, cl, reset);
+                    }
+                }
+            }
+            println!("{}", color_markdown_line(line));
+            continue;
+        }
+        if in_code_block {
+            code_lines.push(line.to_string());
+            continue;
+        }
+        if let Some((num, rest)) = parse_numbered_list_item(line) {
+            let num_color = "\x1b[38;2;84;129;153m";
+            println!(
+                "{}{}{}{}",
+                num_color,
+                num,
+                reset,
+                color_markdown_inline(rest)
+            );
+        } else {
+            println!("{}", color_markdown_line(line));
+        }
+    }
+    if in_code_block {
+        let is_c = is_c_family_lang(&code_lang);
+        for cl in &code_lines {
+            if is_c {
+                println!("  {}", color_c_line(cl));
+            } else {
+                println!("  {}{}{}", default_code_color, cl, reset);
+            }
+        }
     }
 }
 
@@ -1425,7 +1854,13 @@ fn print_table(table_lines: &[&str], theme: Theme) {
     }
 
     let table_str = table.to_string();
-    print_markdown_raw(&table_str, theme);
+    for line in table_str.lines() {
+        if line.trim().starts_with('|') {
+            println!("{}", color_quotes(&color_paths(&color_urls(line))));
+        } else {
+            println!("{}", color_quotes(&color_paths(&color_urls(line))));
+        }
+    }
 }
 
 const INDENT: &str = "  ";
@@ -1829,31 +2264,69 @@ fn update_recent_lines(
         .join("\n  ")
 }
 
-fn print_markdown_indented(content: &str, theme: Theme) {
+fn print_markdown_indented(content: &str, _theme: Theme) {
     let num_color = "\x1b[38;2;84;129;153m";
     let reset = "\x1b[0m";
-    let indented: Vec<String> = content
-        .lines()
-        .map(|line| {
-            if let Some((num, rest)) = parse_numbered_list_item(line) {
-                format!(
-                    "  {}{}{}{}",
-                    num_color,
-                    num,
-                    reset,
-                    color_quotes(&color_paths(&color_urls(rest)))
-                )
+    let default_code_color = "\x1b[38;2;180;200;140m";
+    let mut in_code_block = false;
+    let mut code_lang = String::new();
+    let mut code_lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if !in_code_block {
+                in_code_block = true;
+                code_lang = trimmed
+                    .trim_start_matches(|c| c == '`' || c == '~')
+                    .trim()
+                    .to_string();
+                code_lines.clear();
             } else {
-                format!("  {}", color_quotes(&color_paths(&color_urls(line))))
+                in_code_block = false;
+                let is_c = is_c_family_lang(&code_lang);
+                for cl in &code_lines {
+                    if is_c {
+                        println!("  {}", color_c_line(cl));
+                    } else {
+                        println!("  {}{}{}", default_code_color, cl, reset);
+                    }
+                }
             }
-        })
-        .collect();
-    print_markdown(&indented.join("\n"), theme);
+            println!("  {}", color_markdown_line(line));
+            continue;
+        }
+        if in_code_block {
+            code_lines.push(line.to_string());
+            continue;
+        }
+        if let Some((num, rest)) = parse_numbered_list_item(line) {
+            println!(
+                "  {}{}{}{}",
+                num_color,
+                num,
+                reset,
+                color_markdown_inline(rest)
+            );
+        } else {
+            println!("  {}", color_markdown_line(line));
+        }
+    }
+    if in_code_block {
+        let is_c = is_c_family_lang(&code_lang);
+        for cl in &code_lines {
+            if is_c {
+                println!("  {}", color_c_line(cl));
+            } else {
+                println!("  {}{}{}", default_code_color, cl, reset);
+            }
+        }
+    }
 }
 
 thread_local! {
     static STREAMING_AT_LINE_START: std::cell::Cell<bool> = std::cell::Cell::new(true);
     static STREAMING_IN_CODE_BLOCK: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static STREAMING_CODE_LANG: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
 }
 
 fn print_streaming_indented(content: &str) {
@@ -1869,77 +2342,91 @@ fn print_streaming_indented(content: &str) {
         .saturating_sub(1);
     STREAMING_AT_LINE_START.with(|at_start| {
         STREAMING_IN_CODE_BLOCK.with(|in_code| {
-            let mut result = String::new();
-            let mut start = at_start.get();
-            let mut in_code_block = in_code.get();
-            for line in content.split_inclusive('\n') {
-                let has_nl = line.ends_with('\n');
-                let body = if has_nl {
-                    &line[..line.len() - 1]
-                } else {
-                    line
-                };
-                let nl = if has_nl { "\n" } else { "" };
-
-                let trimmed = body.trim_start();
-                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                    in_code_block = !in_code_block;
-                    result.push_str("  ");
-                    result.push_str(dim_color);
-                    result.push_str(body);
-                    result.push_str(reset);
-                    result.push_str(nl);
-                    start = has_nl;
-                    continue;
-                }
-
-                if in_code_block {
-                    result.push_str("  ");
-                    result.push_str(code_color);
-                    result.push_str(body);
-                    result.push_str(reset);
-                    result.push_str(nl);
-                    start = has_nl;
-                    continue;
-                }
-
-                let is_question = has_nl
-                    && body.trim_end().ends_with('?')
-                    && !body.trim_start().starts_with('|')
-                    && !body.trim_start().starts_with('#')
-                    && !body.contains("  ");
-
-                if is_question {
-                    let visible_len = 2 + body.chars().count();
-                    let pad = term_width.saturating_sub(visible_len);
-                    result.push_str(orange_bg);
-                    result.push_str("  ");
-                    result.push_str(&color_quotes(&color_paths(&color_urls(body))));
-                    result.push_str(&" ".repeat(pad));
-                    result.push_str(reset);
-                    result.push_str(nl);
-                } else if start {
-                    if let Some((num, rest)) = parse_numbered_list_item(body) {
-                        result.push_str("  ");
-                        result.push_str(num_color);
-                        result.push_str(num);
-                        result.push_str(reset);
-                        result.push_str(&color_markdown_inline(rest));
-                        result.push_str(nl);
+            STREAMING_CODE_LANG.with(|code_lang_cell| {
+                let mut result = String::new();
+                let mut start = at_start.get();
+                let mut in_code_block = in_code.get();
+                for line in content.split_inclusive('\n') {
+                    let has_nl = line.ends_with('\n');
+                    let body = if has_nl {
+                        &line[..line.len() - 1]
                     } else {
+                        line
+                    };
+                    let nl = if has_nl { "\n" } else { "" };
+
+                    let trimmed = body.trim_start();
+                    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                        if !in_code_block {
+                            let lang = trimmed
+                                .trim_start_matches(|c| c == '`' || c == '~')
+                                .trim()
+                                .to_string();
+                            *code_lang_cell.borrow_mut() = lang;
+                        }
+                        in_code_block = !in_code_block;
                         result.push_str("  ");
-                        result.push_str(&color_markdown_line(body));
+                        result.push_str(dim_color);
+                        result.push_str(body);
+                        result.push_str(reset);
+                        result.push_str(nl);
+                        start = has_nl;
+                        continue;
+                    }
+
+                    if in_code_block {
+                        let lang = code_lang_cell.borrow().clone();
+                        result.push_str("  ");
+                        if is_c_family_lang(&lang) {
+                            result.push_str(&color_c_line(body));
+                        } else {
+                            result.push_str(code_color);
+                            result.push_str(body);
+                            result.push_str(reset);
+                        }
+                        result.push_str(nl);
+                        start = has_nl;
+                        continue;
+                    }
+
+                    let is_question = has_nl
+                        && body.trim_end().ends_with('?')
+                        && !body.trim_start().starts_with('|')
+                        && !body.trim_start().starts_with('#')
+                        && !body.contains("  ");
+
+                    if is_question {
+                        let visible_len = 2 + body.chars().count();
+                        let pad = term_width.saturating_sub(visible_len);
+                        result.push_str(orange_bg);
+                        result.push_str("  ");
+                        result.push_str(&color_quotes(&color_paths(&color_urls(body))));
+                        result.push_str(&" ".repeat(pad));
+                        result.push_str(reset);
+                        result.push_str(nl);
+                    } else if start {
+                        if let Some((num, rest)) = parse_numbered_list_item(body) {
+                            result.push_str("  ");
+                            result.push_str(num_color);
+                            result.push_str(num);
+                            result.push_str(reset);
+                            result.push_str(&color_markdown_inline(rest));
+                            result.push_str(nl);
+                        } else {
+                            result.push_str("  ");
+                            result.push_str(&color_markdown_line(body));
+                            result.push_str(nl);
+                        }
+                    } else {
+                        result.push_str(&color_markdown_inline(body));
                         result.push_str(nl);
                     }
-                } else {
-                    result.push_str(&color_markdown_inline(body));
-                    result.push_str(nl);
+                    start = has_nl;
                 }
-                start = has_nl;
-            }
-            at_start.set(start);
-            in_code.set(in_code_block);
-            print!("{}", result);
+                at_start.set(start);
+                in_code.set(in_code_block);
+                print!("{}", result);
+            })
         })
     });
     let _ = std::io::stdout().flush();
@@ -2003,6 +2490,334 @@ fn color_markdown_line(line: &str) -> String {
     }
 
     color_markdown_inline(line)
+}
+
+fn is_c_family_lang(lang: &str) -> bool {
+    matches!(
+        lang.to_lowercase().as_str(),
+        "c" | "cpp"
+            | "c++"
+            | "cc"
+            | "cxx"
+            | "h"
+            | "hpp"
+            | "h++"
+            | "hh"
+            | "hxx"
+            | "objc"
+            | "objcpp"
+            | "rust"
+            | "rs"
+            | "go"
+            | "java"
+            | "javascript"
+            | "js"
+            | "typescript"
+            | "ts"
+            | "python"
+            | "py"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "bash"
+            | "sh"
+            | "shell"
+            | "zsh"
+            | "sql"
+    )
+}
+
+static C_KEYWORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "constexpr",
+    "continue",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "explicit",
+    "export",
+    "extern",
+    "false",
+    "float",
+    "for",
+    "friend",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "namespace",
+    "new",
+    "noexcept",
+    "nullptr",
+    "operator",
+    "override",
+    "private",
+    "protected",
+    "public",
+    "register",
+    "reinterpret_cast",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "static_cast",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typedef",
+    "typename",
+    "union",
+    "unsigned",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+    "async",
+    "await",
+    "fn",
+    "impl",
+    "let",
+    "match",
+    "move",
+    "mut",
+    "pub",
+    "ref",
+    "self",
+    "Self",
+    "trait",
+    "type",
+    "use",
+    "where",
+    "box",
+    "crate",
+    "enum",
+    "mod",
+    "super",
+    "unsafe",
+    "dyn",
+    "as",
+    "in",
+    "ref",
+    "func",
+    "var",
+    "defer",
+    "go",
+    "range",
+    "select",
+    "chan",
+    "interface",
+    "map",
+    "package",
+    "import",
+    "nil",
+    "true",
+    "false",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "isize",
+    "f32",
+    "f64",
+    "bool",
+    "str",
+    "String",
+    "Vec",
+    "Option",
+    "Result",
+    "Some",
+    "None",
+    "Ok",
+    "Err",
+];
+
+static C_PREPROC: &[&str] = &[
+    "#include", "#define", "#undef", "#ifdef", "#ifndef", "#if", "#else", "#elif", "#endif",
+    "#pragma", "#error", "#warning", "#line",
+];
+
+fn color_c_line(line: &str) -> String {
+    let reset = "\x1b[0m";
+    let kw_color = "\x1b[38;2;180;140;220m";
+    let type_color = "\x1b[38;2;120;170;230m";
+    let str_color = "\x1b[38;2;200;180;120m";
+    let num_color = "\x1b[38;2;220;180;120m";
+    let comment_color = "\x1b[38;2;100;110;120m\x1b[3m";
+    let preproc_color = "\x1b[38;2;180;160;220m";
+    let fn_color = "\x1b[38;2;220;180;120m";
+    let default_color = "\x1b[38;2;180;200;140m";
+
+    let trimmed_start = line.trim_start();
+    if trimmed_start.starts_with("//") {
+        return format!("{}{}{}", comment_color, line, reset);
+    }
+    if trimmed_start.starts_with('#') {
+        let parts: Vec<&str> = line.splitn(2, char::is_whitespace).collect();
+        let preproc = parts[0];
+        let rest = parts.get(1).map(|s| *s).unwrap_or("");
+        if C_PREPROC.contains(&preproc) {
+            return format!(
+                "{}{}{} {}{}",
+                preproc_color,
+                preproc,
+                reset,
+                default_color,
+                color_c_line(rest)
+            );
+        }
+    }
+
+    let mut result = String::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_block_comment = false;
+
+    while i < bytes.len() {
+        if in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                result.push_str(comment_color);
+                while i < bytes.len() {
+                    result.push(bytes[i] as char);
+                    if bytes[i] == b'/' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                result.push_str(reset);
+                in_block_comment = false;
+                continue;
+            }
+            result.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            result.push_str(comment_color);
+            result.push_str(&line[i..]);
+            result.push_str(reset);
+            break;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let end = line[i..]
+                .find("*/")
+                .map(|p| i + p + 2)
+                .unwrap_or(line.len());
+            result.push_str(comment_color);
+            result.push_str(&line[i..end]);
+            result.push_str(reset);
+            i = end;
+            if end >= line.len() {
+                in_block_comment = !line[i.saturating_sub(2)..].contains("*/");
+            }
+            continue;
+        }
+
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            result.push_str(str_color);
+            result.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                result.push(bytes[i] as char);
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    result.push(bytes[i] as char);
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            result.push_str(reset);
+            continue;
+        }
+
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if C_KEYWORDS.contains(&word) {
+                result.push_str(&format!("{}{}{}", kw_color, word, reset));
+            } else if i < bytes.len() && bytes[i] == b'(' {
+                result.push_str(&format!("{}{}{}", fn_color, word, reset));
+            } else if word
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
+            {
+                result.push_str(&format!("{}{}{}", type_color, word, reset));
+            } else {
+                result.push_str(&format!("{}{}{}", default_color, word, reset));
+            }
+            continue;
+        }
+
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || bytes[i] == b'.'
+                    || bytes[i] == b'x'
+                    || bytes[i] == b'X'
+                    || bytes[i] == b'a'
+                    || bytes[i] == b'b'
+                    || bytes[i] == b'c'
+                    || bytes[i] == b'd'
+                    || bytes[i] == b'e'
+                    || bytes[i] == b'f'
+                    || bytes[i] == b'A'
+                    || bytes[i] == b'B'
+                    || bytes[i] == b'C'
+                    || bytes[i] == b'D'
+                    || bytes[i] == b'E'
+                    || bytes[i] == b'F'
+                    || bytes[i] == b'L'
+                    || bytes[i] == b'l'
+                    || bytes[i] == b'u'
+                    || bytes[i] == b'U')
+            {
+                i += 1;
+            }
+            result.push_str(&format!("{}{}{}", num_color, &line[start..i], reset));
+            continue;
+        }
+
+        result.push(bytes[i] as char);
+        i += 1;
+    }
+
+    result
 }
 
 static MD_INLINE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -2078,6 +2893,13 @@ static URL_RE: LazyLock<Regex> =
 
 static QUOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"\n]*""#).unwrap());
 
+static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\x1b\][0-9];;.*?(?:\x1b\\|\x07)|\x1b\[[0-9;]*[A-Za-z]|\x1b\][0-9]+;.*?(?:\x1b\\|\x07)",
+    )
+    .unwrap()
+});
+
 fn color_paths(text: &str) -> String {
     PATH_RE
         .replace_all(text, |caps: &regex::Captures| {
@@ -2115,9 +2937,9 @@ fn expand_path(path: &str) -> Option<String> {
 }
 
 fn color_path_segments(path: &str) -> String {
-    let teal = "\x1b[38;2;80;170;170m";
+    let light_orange = "\x1b[38;2;230;180;120m";
     let grey = "\x1b[38;2;120;125;140m";
-    let orange = "\x1b[38;2;220;160;80m";
+    let orange = "\x1b[38;2;220;140;50m";
     let reset = "\x1b[0m";
 
     let parts: Vec<&str> = path.split('/').collect();
@@ -2136,7 +2958,7 @@ fn color_path_segments(path: &str) -> String {
         if i == parts.len() - 1 {
             result.push_str(&format!("{}{}{}", orange, part, reset));
         } else {
-            result.push_str(&format!("{}{}{}", teal, part, reset));
+            result.push_str(&format!("{}{}{}", light_orange, part, reset));
         }
         if i < parts.len() - 1 {
             result.push_str(&format!("{}{}{}", grey, '/', reset));
@@ -2150,7 +2972,7 @@ fn color_urls(text: &str) -> String {
         .replace_all(text, |caps: &regex::Captures| {
             let url = &caps[0];
             format!(
-                "\x1b]8;;{}\x07\x1b[38;2;120;170;230m{}\x1b[0m\x1b]8;;\x07",
+                "\x1b]8;;{}\x07\x1b[38;2;100;160;240m{}\x1b[0m\x1b]8;;\x07",
                 url, url
             )
         })
@@ -2216,6 +3038,36 @@ fn color_json_line(line: &str) -> String {
     while i < bytes.len() {
         let c = bytes[i] as char;
 
+        if bytes[i] == 0x1b {
+            let seq_start = i;
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != 0x07 && bytes[i] != 0x1b {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == 0x07 {
+                    i += 1;
+                } else if i + 1 < bytes.len() && bytes[i] == 0x1b && bytes[i + 1] == b'\\' {
+                    i += 2;
+                }
+            } else if i < bytes.len() {
+                i += 1;
+            }
+            if let Some(seq) = line.get(seq_start..i) {
+                result.push_str(seq);
+            }
+            continue;
+        }
+
         if bytes[i] >= 0x80 {
             let ch_len = utf8_char_len(bytes[i]);
             if let Some(ch) = line.get(i..i + ch_len) {
@@ -2276,6 +3128,8 @@ fn color_json_line(line: &str) -> String {
                     result.push_str(key_color);
                     result.push_str(s);
                     result.push_str(reset);
+                } else if s.contains('\x1b') {
+                    result.push_str(s);
                 } else {
                     result.push_str(string_color);
                     result.push_str(s);
@@ -2498,6 +3352,45 @@ pub fn set_last_message(msg: &str) {
     *last_message_store().lock().unwrap() = trimmed.to_string();
 }
 
+pub fn clear_last_message() {
+    *last_message_store().lock().unwrap() = String::new();
+}
+
+static QUEUED_MESSAGES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+fn queued_messages_store() -> &'static std::sync::Mutex<Vec<String>> {
+    QUEUED_MESSAGES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+pub fn add_queued_message(msg: &str) {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    queued_messages_store()
+        .lock()
+        .unwrap()
+        .push(trimmed.to_string());
+}
+
+pub fn pop_queued_message() -> Option<String> {
+    let mut store = queued_messages_store().lock().unwrap();
+    if store.is_empty() {
+        None
+    } else {
+        Some(store.remove(0))
+    }
+}
+
+pub fn clear_queued_messages() {
+    queued_messages_store().lock().unwrap().clear();
+}
+
+pub fn queued_message_count() -> usize {
+    queued_messages_store().lock().unwrap().len()
+}
+
 pub fn render_top_bar() {
     let mut stdout = std::io::stdout();
     if !stdout.is_terminal() {
@@ -2532,6 +3425,26 @@ pub fn render_top_bar() {
     }
 }
 
+pub fn position_cursor_for_response() {
+    let mut stdout = std::io::stdout();
+    if !stdout.is_terminal() {
+        return;
+    }
+    if let Some((h, _)) = Term::stdout().size_checked() {
+        if h < 8 {
+            return;
+        }
+        let h = u16::max(h, 8);
+        let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed) as u16;
+        let queued = queued_message_count() as u16;
+        let scroll_end = h.saturating_sub(7 + wrap + queued);
+        if scroll_end >= 1 {
+            print!("\x1b[{};1H", scroll_end);
+            let _ = stdout.flush();
+        }
+    }
+}
+
 pub fn setup_context_bar() {
     let mut stdout = std::io::stdout();
     if !stdout.is_terminal() {
@@ -2542,8 +3455,43 @@ pub fn setup_context_bar() {
             return;
         }
         let h = u16::max(h, 8);
-        print!("\n\x1b[2;{}r", h - 6);
+        let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let queued = queued_message_count();
+        let scroll_end = (h as usize).saturating_sub(7 + wrap + queued);
+        print!("\x1b[1;{}r", scroll_end.max(1));
         clear_bottom_bar(h);
+        let _ = stdout.flush();
+    }
+}
+
+pub fn handle_resize() {
+    let mut stdout = std::io::stdout();
+    if !stdout.is_terminal() {
+        return;
+    }
+    if let Some((h, w)) = Term::stdout().size_checked() {
+        if h < 8 {
+            return;
+        }
+        let h = u16::max(h, 8);
+        let w = u16::max(w, 1);
+        INPUT_WRAP_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+        PREV_QUEUED_COUNT.store(queued_message_count(), std::sync::atomic::Ordering::Relaxed);
+
+        let mut seq = String::new();
+        seq.push_str("\x1b7");
+        seq.push_str("\x1b[r");
+        seq.push_str("\x1b[?25l");
+        for r in 1..=h {
+            seq.push_str(&format!("\x1b[{};1H\x1b[2K", r));
+        }
+        let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let queued = queued_message_count();
+        let scroll_end = (h as usize).saturating_sub(7 + wrap + queued);
+        seq.push_str(&format!("\x1b[1;{}r", scroll_end.max(1)));
+        seq.push_str("\x1b8");
+        seq.push_str("\x1b[?25h");
+        print!("{}", seq);
         let _ = stdout.flush();
     }
 }
@@ -2564,25 +3512,28 @@ pub fn redraw_bottom_bar() {
 }
 
 fn clear_bottom_bar(h: u16) {
-    print!(
-        "\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H",
-        h,
-        h - 1,
-        h - 2,
-        h - 3,
-        h - 4,
-        h - 5,
-        h - 6
-    );
+    let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed) as u16;
+    let queued = queued_message_count() as u16;
+    let mut clear_seq = String::new();
+    let fixed_rows: Vec<u16> = [h - 1, h - 2, h - 3, h - 4, h - 5, h - 6]
+        .into_iter()
+        .chain((0..wrap).map(|i| h - 7 - i))
+        .chain((0..queued).map(|i| h - 6 - wrap - i))
+        .collect();
+    for r in &fixed_rows {
+        if *r >= 1 {
+            clear_seq.push_str(&format!("\x1b[{};1H\x1b[2K", r));
+        }
+    }
+    print!("{}", clear_seq);
 }
 
 pub fn render_context_bar(
     started_at: std::time::Instant,
-    response_started: Option<std::time::Instant>,
-    last_response_duration: Option<std::time::Duration>,
     total_tokens: usize,
     context_limit: usize,
     active_subagents: usize,
+    response_state: &std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>,
 ) {
     let mut stdout = std::io::stdout();
     if !stdout.is_terminal() {
@@ -2642,25 +3593,6 @@ pub fn render_context_bar(
             (String::new(), 0)
         };
 
-        let response_part = if let Some(rs) = response_started {
-            const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-            let elapsed_ms = rs.elapsed().as_millis();
-            let frame = SPINNER_FRAMES[(elapsed_ms / 120) as usize % SPINNER_FRAMES.len()];
-            let hue = ((elapsed_ms / 8) as u32) % 360;
-            let (r, g, b) = hsl_to_rgb(hue, 70, 60);
-            let resp_text = format!("⏱ {} {}", frame, format_runtime(rs.elapsed()));
-            let resp_styled = console::style(&resp_text).true_color(r, g, b);
-            let resp_visible = resp_text.chars().count();
-            (resp_styled.to_string(), resp_visible)
-        } else if let Some(dur) = last_response_duration {
-            let resp_text = format!("✓ {}", format_runtime(dur));
-            let resp_styled = console::style(&resp_text).true_color(120, 200, 120);
-            let resp_visible = resp_text.chars().count();
-            (resp_styled.to_string(), resp_visible)
-        } else {
-            (String::new(), 0)
-        };
-
         let runtime_text = format_runtime(started_at.elapsed());
         let runtime_styled = console::style(&runtime_text).true_color(120, 125, 140);
         let runtime_visible = runtime_text.chars().count();
@@ -2693,46 +3625,179 @@ pub fn render_context_bar(
             bg,
             console::style(&sep).true_color(60, 60, 60)
         );
+        let top_sep = "═".repeat(width);
+        let top_sep_styled = format!(
+            "{}{}\x1b[0m",
+            bg,
+            console::style(&top_sep).true_color(60, 60, 60)
+        );
 
-        let spinner_line = if response_part.1 > 0 {
-            let pad = " ".repeat(width.saturating_sub(response_part.1));
-            format!("{}{}{}{}", bg, reapply(&response_part.0), pad, reset)
+        let msg = last_message_store().lock().unwrap().clone();
+        let dim = "\x1b[38;2;120;125;140m";
+        let fg = "\x1b[38;2;200;202;210m";
+
+        let (response_started, last_response_duration) =
+            *response_state.lock().unwrap_or_else(|e| e.into_inner());
+        let timer_str = if let Some(rs) = response_started {
+            const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let elapsed_ms = rs.elapsed().as_millis();
+            let frame = SPINNER_FRAMES[(elapsed_ms / 120) as usize % SPINNER_FRAMES.len()];
+            let text = format!("⏱ {} {} ", frame, format_runtime(rs.elapsed()));
+            let hue = ((elapsed_ms / 8) as u32) % 360;
+            let (r, g, b) = hsl_to_rgb(hue, 70, 60);
+            console::style(&text)
+                .true_color(r, g, b)
+                .to_string()
+                .replace("\x1b[0m", &format!("\x1b[0m{}", bg))
+        } else if let Some(dur) = last_response_duration {
+            let text = format!("✓ {} ", format_runtime(dur));
+            console::style(&text)
+                .true_color(120, 200, 120)
+                .to_string()
+                .replace("\x1b[0m", &format!("\x1b[0m{}", bg))
         } else {
-            format!("{}{}{}", bg, " ".repeat(width), reset)
+            String::new()
+        };
+        let timer_visible = if let Some(rs) = response_started {
+            const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let elapsed_ms = rs.elapsed().as_millis();
+            let frame = SPINNER_FRAMES[(elapsed_ms / 120) as usize % SPINNER_FRAMES.len()];
+            format!("⏱ {} {} ", frame, format_runtime(rs.elapsed()))
+                .chars()
+                .count()
+        } else if let Some(dur) = last_response_duration {
+            format!("✓ {} ", format_runtime(dur)).chars().count()
+        } else {
+            0
         };
 
-        if width >= total_visible + 2 {
-            let gap = width - total_visible;
+        let prev_prefix = format!("{}{}›{} ", bg, dim, fg);
+        let prev_prefix_len = 2;
+        let prev_avail = width.saturating_sub(timer_visible + prev_prefix_len + 1);
+        let prev_truncated: String = if msg.is_empty() {
+            String::new()
+        } else if msg.chars().count() > prev_avail {
+            let taken: String = msg.chars().take(prev_avail.saturating_sub(1)).collect();
+            format!("{}…", taken)
+        } else {
+            msg.clone()
+        };
+        let prev_visible = timer_visible + prev_prefix_len + prev_truncated.chars().count();
+        let prev_pad = " ".repeat(width.saturating_sub(prev_visible));
+        let prev_line = format!(
+            "{}{}{}{}{}",
+            timer_str, prev_prefix, prev_truncated, prev_pad, reset
+        );
+
+        let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed) as u16;
+        let queued = queued_messages_store().lock().unwrap().clone();
+        let queued_count = queued.len() as u16;
+        let status_row = h - 1;
+        let lower_sep_row = h - 2;
+        let input_row_val = h - 3 - wrap;
+        let upper_sep_row = h - 4 - wrap;
+        let prev_row = h - 5 - wrap - queued_count;
+        let top_sep_row = h - 6 - wrap - queued_count;
+
+        let queued_yellow = "\x1b[38;2;230;200;120m";
+        let mut queued_lines: Vec<(u16, String)> = Vec::new();
+        for (i, qmsg) in queued.iter().enumerate() {
+            let qrow = prev_row + 1 + i as u16;
+            let prefix = format!("{}{}{}.{} ", bg, queued_yellow, i + 1, bg);
+            let prefix_visible = format!("{}. ", i + 1).chars().count() + 1;
+            let q_avail = width.saturating_sub(prefix_visible + 1);
+            let q_truncated: String = if qmsg.chars().count() > q_avail {
+                let taken: String = qmsg.chars().take(q_avail.saturating_sub(1)).collect();
+                format!("{}…", taken)
+            } else {
+                qmsg.clone()
+            };
+            let q_visible = prefix_visible + q_truncated.chars().count();
+            let q_pad = " ".repeat(width.saturating_sub(q_visible));
+            let q_line = format!(
+                "{}{}{}{}{}",
+                prefix, queued_yellow, q_truncated, q_pad, reset
+            );
+            queued_lines.push((qrow, q_line));
+        }
+
+        // Build dynamic row list from top to bottom
+        let mut rows: Vec<(u16, String)> = Vec::new();
+        rows.push((top_sep_row, top_sep_styled.clone()));
+        rows.push((prev_row, prev_line.clone()));
+        for (r, l) in &queued_lines {
+            rows.push((*r, l.clone()));
+        }
+        rows.push((upper_sep_row, sep_styled.clone()));
+
+        let (mi_provider, mi_model, mi_subagents) = model_info_store().lock().unwrap().clone();
+        let model_color = "\x1b[38;2;120;170;230m";
+        let server_color = "\x1b[38;2;180;160;220m";
+        let mi_subagent_color = "\x1b[38;2;180;140;220m";
+        let mi_left = format!(
+            "{}{}{}{}::{}{}",
+            bg, model_color, mi_model, reset, server_color, mi_provider
+        );
+        let mi_left = reapply(&mi_left);
+        let mi_left_visible = mi_model.chars().count() + 2 + mi_provider.chars().count();
+        let mi_subagent_text = if mi_subagents > 0 {
+            let label = if mi_subagents > 1 {
+                format!("{} agents", mi_subagents)
+            } else {
+                format!("{} agent", mi_subagents)
+            };
+            format!("{}{}{}", mi_subagent_color, label, reset)
+        } else {
+            String::new()
+        };
+        let mi_subagent_visible = if mi_subagents > 0 {
+            if mi_subagents > 1 {
+                format!("{} agents", mi_subagents).chars().count()
+            } else {
+                format!("{} agent", mi_subagents).chars().count()
+            }
+        } else {
+            0
+        };
+        let mi_sep = if !mi_model.is_empty() {
+            format!("{}  {}", reapply(&mi_left), sep_str)
+        } else {
+            String::new()
+        };
+        let mi_sep_visible = if !mi_model.is_empty() {
+            mi_left_visible + 2
+        } else {
+            0
+        };
+
+        let combined_left_visible = mi_sep_visible + left_visible;
+        let combined_total_visible = mi_sep_visible + total_visible + mi_subagent_visible;
+
+        if width >= combined_total_visible + 2 {
+            let gap = width - combined_total_visible;
             let line = format!(
-                "{}{}{}{}{}{}{}{}{}{}{}",
+                "{}{}{}{}{}{}{}{}{}{}{}{}{}",
                 bg,
+                mi_sep,
                 reapply(&cwd_part.0),
                 if cwd_part.1 > 0 { sep_str } else { "" },
                 reapply(&branch_part.0),
                 if subagent_part.1 > 0 { sep_str } else { "" },
                 reapply(&subagent_part.0),
                 " ".repeat(gap),
+                reapply(&mi_subagent_text),
                 reapply(&runtime_styled.to_string()),
                 if right_visible > 0 { sep_str } else { "" },
                 reapply(&right_text),
                 reset
             );
-            print!(
-                "\x1b7\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}\x1b8",
-                h - 5,
-                spinner_line,
-                h - 4,
-                sep_styled,
-                h - 2,
-                sep_styled,
-                h - 1,
-                line
-            );
-        } else if width >= left_visible + 2 {
-            let pad = " ".repeat(width.saturating_sub(left_visible));
+            rows.push((status_row, line));
+        } else if width >= combined_left_visible + 2 {
+            let pad = " ".repeat(width.saturating_sub(combined_left_visible));
             let line = format!(
-                "{}{}{}{}{}{}{}{}",
+                "{}{}{}{}{}{}{}{}{}",
                 bg,
+                mi_sep,
                 reapply(&cwd_part.0),
                 if cwd_part.1 > 0 { sep_str } else { "" },
                 reapply(&branch_part.0),
@@ -2741,94 +3806,37 @@ pub fn render_context_bar(
                 pad,
                 reset
             );
-            print!(
-                "\x1b7\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}\x1b8",
-                h - 5,
-                spinner_line,
-                h - 4,
-                sep_styled,
-                h - 2,
-                sep_styled,
-                h - 1,
-                line
-            );
+            rows.push((status_row, line));
         } else {
             let pad = " ".repeat(width);
-            print!(
-                "\x1b7\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}\x1b[{};1H\x1b[2K{}{}{}\x1b8",
-                h - 5,
-                spinner_line,
-                h - 4,
-                sep_styled,
-                h - 2,
-                sep_styled,
-                h - 1,
-                bg,
-                pad,
-                reset
-            );
+            rows.push((status_row, format!("{}{}{}", bg, pad, reset)));
         }
+
+        rows.push((lower_sep_row, sep_styled.clone()));
+
+        let input_row = input_row_val;
+
+        let mut output = String::from("\x1b7");
+        for (r, content) in &rows {
+            output.push_str(&format!("\x1b[{};1H\x1b[2K{}", r, content));
+        }
+        if response_started.is_some() {
+            output.push_str("\x1b8");
+        } else {
+            let col = INPUT_CURSOR_COL.load(std::sync::atomic::Ordering::Relaxed);
+            output.push_str(&format!("\x1b8\x1b[{};{}H\x1b[1 q", input_row, col));
+        }
+        print!("{}", output);
         let _ = stdout.flush();
     }
 }
 
 pub fn render_model_info_bar(provider_name: &str, model_name: &str, active_subagents: usize) {
-    let mut stdout = std::io::stdout();
-    if !stdout.is_terminal() {
-        return;
-    }
-    if let Some((h, w)) = Term::stdout().size_checked() {
-        if h < 8 {
-            return;
-        }
-        let h = u16::max(h, 8);
-        let width = usize::from(w);
-        let bg = "\x1b[48;2;42;44;52m";
-        let model_color = "\x1b[38;2;120;170;230m";
-        let sep_color = "\x1b[38;2;90;95;105m";
-        let server_color = "\x1b[38;2;180;160;220m";
-        let subagent_color = "\x1b[38;2;180;140;220m";
-        let reset = "\x1b[0m";
-        let reapply = |s: &str| s.replace("\x1b[0m", &format!("\x1b[0m{}", bg));
-        let left = format!(
-            "{}{}{}{}::{}{}",
-            bg, model_color, model_name, reset, server_color, provider_name
-        );
-        let left = reapply(&left);
-        let left_visible = model_name.chars().count() + 2 + provider_name.chars().count();
-
-        let subagent_text = if active_subagents > 0 {
-            let label = if active_subagents > 1 {
-                format!("{} agents", active_subagents)
-            } else {
-                format!("{} agent", active_subagents)
-            };
-            format!("{}{}{}", subagent_color, label, reset)
-        } else {
-            String::new()
-        };
-        let subagent_visible = if active_subagents > 0 {
-            if active_subagents > 1 {
-                format!("{} agents", active_subagents).chars().count()
-            } else {
-                format!("{} agent", active_subagents).chars().count()
-            }
-        } else {
-            0
-        };
-
-        let gap = width.saturating_sub(left_visible + subagent_visible);
-        let line = format!(
-            "{}{}{}{}",
-            left,
-            " ".repeat(gap),
-            reapply(&subagent_text),
-            reset
-        );
-        let _ = sep_color;
-        print!("\x1b7\x1b[{};1H\x1b[2K{}\x1b8", h, line);
-        let _ = stdout.flush();
-    }
+    *model_info_store().lock().unwrap() = (
+        provider_name.to_string(),
+        model_name.to_string(),
+        active_subagents,
+    );
 }
 
 fn format_runtime(elapsed: std::time::Duration) -> String {
@@ -2840,8 +3848,10 @@ fn format_runtime(elapsed: std::time::Duration) -> String {
         format!("{}h{:02}m{:02}s", h, m, s)
     } else if m > 0 {
         format!("{}m{:02}s", m, s)
+    } else if s > 0 {
+        format!("{}.{:03}s", s, elapsed.subsec_millis())
     } else {
-        format!("{}s", s)
+        format!("{}ms", elapsed.as_millis())
     }
 }
 
@@ -2889,7 +3899,12 @@ pub fn input_row() -> Option<u16> {
     })
 }
 
-pub fn render_input_line(buffer: &str, cursor: usize, queued: usize) {
+pub fn render_input_line(
+    buffer: &str,
+    cursor: usize,
+    queued: usize,
+    _response_state: &std::sync::Mutex<(Option<std::time::Instant>, Option<std::time::Duration>)>,
+) {
     let mut stdout = std::io::stdout();
     if !stdout.is_terminal() {
         return;
@@ -2899,32 +3914,95 @@ pub fn render_input_line(buffer: &str, cursor: usize, queued: usize) {
             return;
         }
         let h = u16::max(h, 8);
-        let row = h - 3;
         let bg = "\x1b[48;2;42;44;52m";
         let reset = "\x1b[0m";
+
         let prompt = format!("{}\x1b[38;2;255;206;71m›{} ", bg, bg);
-        let queue_tag_visible: usize;
-        let queue_tag = if queued > 0 {
-            queue_tag_visible = format!("[{} queued] ", queued).chars().count();
-            format!("\x1b[38;2;95;175;120m[{} queued]{} ", queued, bg)
-        } else {
-            queue_tag_visible = 0;
-            String::new()
-        };
-        let before_cursor: String = buffer.chars().take(cursor).collect();
-        let after_cursor: String = buffer.chars().skip(cursor).collect();
+        let queue_tag_visible: usize = 0;
+        let queue_tag = String::new();
         let width = usize::from(w);
-        let visible_len = 2 + queue_tag_visible + buffer.chars().count();
-        let pad = " ".repeat(width.saturating_sub(visible_len));
-        let line = format!(
-            "{}{}{}{}{}{}",
-            prompt, queue_tag, before_cursor, after_cursor, pad, reset
-        );
-        let cursor_col = 2 + queue_tag_visible + cursor + 1;
-        print!(
-            "\x1b7\x1b[{};1H\x1b[2K{}\x1b[{};{}H\x1b8",
-            row, line, row, cursor_col
-        );
+
+        let prefix_visible = 2 + queue_tag_visible;
+        let buffer_chars: Vec<char> = buffer.chars().collect();
+        let buffer_len = buffer_chars.len();
+
+        let first_row_avail = width.saturating_sub(prefix_visible);
+        let extra_rows = if buffer_len <= first_row_avail {
+            0
+        } else {
+            let remaining = buffer_len - first_row_avail;
+            (remaining + width - 1) / width
+        };
+
+        let prev_wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let cur_queued = queued_message_count();
+        let prev_queued = PREV_QUEUED_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        if extra_rows != prev_wrap || cur_queued != prev_queued {
+            INPUT_WRAP_ROWS.store(extra_rows, std::sync::atomic::Ordering::Relaxed);
+            PREV_QUEUED_COUNT.store(cur_queued, std::sync::atomic::Ordering::Relaxed);
+            let scroll_end = (h as usize).saturating_sub(7 + extra_rows + cur_queued);
+            print!("\x1b[1;{}r", scroll_end.max(1));
+            for i in 0..(extra_rows.max(prev_wrap)) {
+                let r = h - 4 - i as u16;
+                if r >= 1 {
+                    print!("\x1b[{};1H\x1b[2K", r);
+                }
+            }
+        }
+
+        let input_top_row = h - 3 - extra_rows as u16;
+
+        let chars: Vec<char> = buffer_chars.clone();
+        let mut render_rows: Vec<String> = Vec::new();
+        let mut idx = 0;
+        let mut row_idx = 0;
+        while idx < chars.len() {
+            let avail = if row_idx == 0 { first_row_avail } else { width };
+            let end = (idx + avail).min(chars.len());
+            let chunk: String = chars[idx..end].iter().collect();
+            render_rows.push(chunk);
+            idx = end;
+            row_idx += 1;
+        }
+        if render_rows.is_empty() {
+            render_rows.push(String::new());
+        }
+
+        let mut output = String::new();
+        for (i, chunk) in render_rows.iter().enumerate() {
+            let r = input_top_row + i as u16;
+            output.push_str(&format!("\x1b[{};1H\x1b[2K", r));
+            let padded_chunk = if i == 0 {
+                format!("{}{}{}{}", bg, prompt, queue_tag, chunk)
+            } else {
+                format!("{}{}", bg, chunk)
+            };
+            let line_visible = if i == 0 {
+                prefix_visible + chunk.chars().count()
+            } else {
+                chunk.chars().count()
+            };
+            let pad = " ".repeat(width.saturating_sub(line_visible));
+            output.push_str(&format!("{}{}{}", padded_chunk, pad, reset));
+        }
+
+        let cursor_abs = prefix_visible + cursor;
+        let cursor_row_idx = if cursor_abs < first_row_avail {
+            0
+        } else {
+            1 + (cursor_abs - first_row_avail) / width
+        };
+        let cursor_col = if cursor_row_idx == 0 {
+            cursor_abs + 1
+        } else {
+            (cursor_abs - first_row_avail) % width + 1
+        };
+        let cursor_row = input_top_row + cursor_row_idx as u16;
+
+        INPUT_CURSOR_COL.store(cursor_col, std::sync::atomic::Ordering::Relaxed);
+
+        output.push_str(&format!("\x1b[{};{}H\x1b[1 q", cursor_row, cursor_col));
+        print!("\x1b7{}\x1b8", output);
         let _ = stdout.flush();
     }
 }
@@ -2939,7 +4017,20 @@ pub fn clear_input_line() {
             return;
         }
         let h = u16::max(h, 8);
-        print!("\x1b7\x1b[{};1H\x1b[2K\x1b8", h - 3);
+        let wrap = INPUT_WRAP_ROWS.swap(0, std::sync::atomic::Ordering::Relaxed) as u16;
+        let queued = queued_message_count();
+        clear_queued_messages();
+        PREV_QUEUED_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+        let scroll_end = (h as usize).saturating_sub(7 + wrap as usize + queued);
+        print!("\x1b[1;{}r", scroll_end.max(1));
+        let mut clear_seq = String::new();
+        for i in 0..=(1 + wrap + queued as u16) {
+            let r = h - 3 - i;
+            if r >= 1 {
+                clear_seq.push_str(&format!("\x1b[{};1H\x1b[2K", r));
+            }
+        }
+        print!("\x1b7{}\x1b[0 q\x1b8", clear_seq);
         let _ = stdout.flush();
     }
 }
@@ -2954,17 +4045,18 @@ pub fn teardown_context_bar() {
             return;
         }
         let h = u16::max(h, 8);
-        let _ = writeln!(
-            stdout,
-            "\x1b[r\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H",
-            h,
-            h - 1,
-            h - 2,
-            h - 3,
-            h - 4,
-            h - 5,
-            h - 6
-        );
+        let wrap = INPUT_WRAP_ROWS.swap(0, std::sync::atomic::Ordering::Relaxed) as u16;
+        let queued = queued_message_count();
+        clear_queued_messages();
+        PREV_QUEUED_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut clear_seq = String::from("\x1b[r");
+        for i in 0..=(5 + wrap + queued as u16) {
+            let r = h - 1 - i;
+            if r >= 1 {
+                clear_seq.push_str(&format!("\x1b[{};1H\x1b[2K", r));
+            }
+        }
+        let _ = writeln!(stdout, "{}\x1b[0 q", clear_seq);
         let _ = stdout.flush();
     }
 }
