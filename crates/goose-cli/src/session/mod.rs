@@ -1879,6 +1879,12 @@ impl CliSession {
                     if let Err(e) = self.handle_interrupted_messages(true).await {
                         eprintln!("Error handling interruption: {}", e);
                     }
+                    if !is_json_mode && !is_stream_json_mode {
+                        println!(
+                            "{}",
+                            console::style("**interrupted**").true_color(220, 140, 50)
+                        );
+                    }
                     break;
                 }
             }
@@ -1893,6 +1899,7 @@ impl CliSession {
                 println!();
             }
             output::notify_response_complete();
+            output::print_response_separator();
         }
 
         if is_json_mode {

@@ -1291,7 +1291,14 @@ fn render_todo_request(call: &CallToolRequestParams, _debug: bool) {
     let items: Vec<&str> = content
         .lines()
         .map(|l| l.trim_start())
-        .filter(|l| !l.is_empty())
+        .filter(|l| {
+            l.starts_with("- [x]")
+                || l.starts_with("- [X]")
+                || l.starts_with("- [~]")
+                || l.starts_with("- [ ]")
+                || l.starts_with("- ")
+                || l.starts_with("* ")
+        })
         .collect();
 
     let count = items.len();
@@ -1351,11 +1358,7 @@ fn render_todo_request(call: &CallToolRequestParams, _debug: bool) {
                 rest.trim().to_string(),
             )
         } else {
-            (
-                format!("{}○{}", grey, reset),
-                pending_text_color,
-                line.to_string(),
-            )
+            continue;
         };
 
         let num = format!("{}.", i + 1);
@@ -1496,6 +1499,20 @@ fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
             style(deps_str).dim()
         );
     }
+}
+
+pub fn print_response_separator() {
+    let mut stdout = std::io::stdout();
+    if !stdout.is_terminal() {
+        return;
+    }
+    let width = Term::stdout()
+        .size_checked()
+        .map(|(_h, w)| w as usize)
+        .unwrap_or(80);
+    let sep = "═".repeat(width);
+    println!("{}{}{}", "\x1b[38;2;60;60;60m", sep, "\x1b[0m");
+    let _ = stdout.flush();
 }
 
 pub fn notify_response_complete() {
@@ -2937,14 +2954,14 @@ fn expand_path(path: &str) -> Option<String> {
 }
 
 fn color_path_segments(path: &str) -> String {
-    let light_orange = "\x1b[38;2;230;180;120m";
+    let light_blue = "\x1b[38;2;140;180;230m";
     let grey = "\x1b[38;2;120;125;140m";
-    let orange = "\x1b[38;2;220;140;50m";
+    let mid_blue = "\x1b[38;2;90;130;200m";
     let reset = "\x1b[0m";
 
     let parts: Vec<&str> = path.split('/').collect();
     if parts.len() <= 1 {
-        return format!("{}{}{}", orange, path, reset);
+        return format!("{}{}{}", mid_blue, path, reset);
     }
 
     let mut result = String::new();
@@ -2956,9 +2973,9 @@ fn color_path_segments(path: &str) -> String {
             continue;
         }
         if i == parts.len() - 1 {
-            result.push_str(&format!("{}{}{}", orange, part, reset));
+            result.push_str(&format!("{}{}{}", mid_blue, part, reset));
         } else {
-            result.push_str(&format!("{}{}{}", light_orange, part, reset));
+            result.push_str(&format!("{}{}{}", light_blue, part, reset));
         }
         if i < parts.len() - 1 {
             result.push_str(&format!("{}{}{}", grey, '/', reset));
@@ -3682,11 +3699,22 @@ pub fn render_context_bar(
         } else {
             msg.clone()
         };
+        let prev_text_styled: String = if let Some(rs) = response_started {
+            let elapsed_ms = rs.elapsed().as_millis();
+            let hue = ((elapsed_ms / 8) as u32) % 360;
+            let (r, g, b) = hsl_to_rgb(hue, 70, 60);
+            console::style(&prev_truncated)
+                .true_color(r, g, b)
+                .to_string()
+                .replace("\x1b[0m", &format!("\x1b[0m{}", bg))
+        } else {
+            format!("{}{}{}", fg, prev_truncated, reset)
+        };
         let prev_visible = timer_visible + prev_prefix_len + prev_truncated.chars().count();
         let prev_pad = " ".repeat(width.saturating_sub(prev_visible));
         let prev_line = format!(
             "{}{}{}{}{}",
-            timer_str, prev_prefix, prev_truncated, prev_pad, reset
+            timer_str, prev_prefix, prev_text_styled, prev_pad, reset
         );
 
         let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed) as u16;
