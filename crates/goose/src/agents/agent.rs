@@ -84,8 +84,11 @@ const DEFAULT_MAX_TURNS: u32 = 1000;
 const DEFAULT_STOP_HOOK_BLOCK_CAP: u32 = 8;
 const COMPACTION_PROGRESS_TEXT: &str = "goose is compacting the conversation...";
 const MAX_EMPTY_TURN_RETRIES: u32 = 3;
+const MAX_TEXT_ONLY_NUDGES: u32 = 2;
 const EMPTY_TURN_MESSAGE: &str =
     "The model returned an empty response. Please resend your message to continue.";
+const TOOL_NUDGE_MESSAGE: &str =
+    "You described a plan but did not call any tools. Proceed now by calling the appropriate tools to implement your plan. Do not describe what you will do — call the tools directly.";
 const DEFAULT_FRONTEND_INSTRUCTIONS: &str = "The following tools are provided directly by the frontend and will be executed by the frontend when called.";
 
 fn provider_creation_error(error: anyhow::Error, context: impl fmt::Display) -> anyhow::Error {
@@ -2297,6 +2300,7 @@ impl Agent {
             });
             let mut compaction_attempts = 0;
             let mut empty_turn_retries = 0u32;
+            let mut text_only_nudges = 0u32;
             let mut retrying_after_empty_turn = false;
             let mut last_assistant_text = String::new();
             let mut turn_total_usage = Usage::default();
@@ -3258,7 +3262,17 @@ impl Agent {
                                     exit_chat = true;
                                 }
                                 Ok(_) => {
-                                    exit_chat = true;
+                                    if !empty_response && provider_produced_content && text_only_nudges < MAX_TEXT_ONLY_NUDGES {
+                                        text_only_nudges += 1;
+                                        let message = push_message_with_id(
+                                            &mut messages_to_add,
+                                            Message::user().with_text(TOOL_NUDGE_MESSAGE)
+                                                .with_visibility(false, true),
+                                        );
+                                        yield AgentEvent::Message(message);
+                                    } else {
+                                        exit_chat = true;
+                                    }
                                 }
                                 Err(e) => {
                                     error!("Retry logic failed: {}", e);

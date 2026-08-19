@@ -222,6 +222,7 @@ pub fn set_thinking_message(s: &String) {
 }
 
 pub fn render_message(message: &Message, debug: bool) {
+    set_tool_pane_mode(false);
     if !message.is_user_visible() {
         return;
     }
@@ -241,18 +242,19 @@ pub fn render_message(message: &Message, debug: bool) {
     for content in &message.content {
         match content {
             MessageContent::ActionRequired(action) => match &action.data {
-                ActionRequiredData::ToolConfirmation { tool_name, .. } => {
-                    println!("action_required(tool_confirmation): {}", tool_name)
-                }
+                ActionRequiredData::ToolConfirmation { tool_name, .. } => locked_println(&format!(
+                    "action_required(tool_confirmation): {}",
+                    tool_name
+                )),
                 ActionRequiredData::Elicitation { message, .. } => {
-                    println!("action_required(elicitation): {}", message)
+                    locked_println(&format!("action_required(elicitation): {}", message))
                 }
                 ActionRequiredData::ElicitationResponse { id, .. } => {
-                    println!("action_required(elicitation_response): {}", id)
+                    locked_println(&format!("action_required(elicitation_response): {}", id))
                 }
-                ActionRequiredData::ToolConfirmationResponse { id, .. } => {
-                    println!("action_required(tool_confirmation_response): {}", id)
-                }
+                ActionRequiredData::ToolConfirmationResponse { id, .. } => locked_println(
+                    &format!("action_required(tool_confirmation_response): {}", id),
+                ),
             },
             MessageContent::Text(text) => {
                 if is_assistant {
@@ -270,17 +272,23 @@ pub fn render_message(message: &Message, debug: bool) {
             MessageContent::ToolRequest(req) => render_tool_request(req, theme, debug),
             MessageContent::ToolResponse(resp) => render_tool_response(resp, debug),
             MessageContent::Image(image) => {
-                println!("Image: [data: {}, type: {}]", image.data, image.mime_type);
+                locked_println(&format!(
+                    "Image: [data: {}, type: {}]",
+                    image.data, image.mime_type
+                ));
             }
             MessageContent::Thinking(t) => render_thinking(&t.thinking, theme),
             MessageContent::RedactedThinking(_) => {
-                println!("\n{}", style("Thinking:").italic().true_color(84, 129, 153));
-                println!(
+                locked_println(&format!(
+                    "\n{}",
+                    style("Thinking:").italic().true_color(84, 129, 153)
+                ));
+                locked_println(&format!(
                     "{}",
                     style(" Thinking was redacted ")
                         .true_color(84, 129, 153)
                         .on_true_color(30, 46, 55)
-                );
+                ));
             }
             MessageContent::SystemNotification(notification) => {
                 match notification.notification_type {
@@ -291,7 +299,7 @@ pub fn render_message(message: &Message, debug: bool) {
                     }
                     SystemNotificationType::InlineMessage => {
                         hide_thinking();
-                        println!("\n{} {}", style("·").dim(), &notification.msg);
+                        locked_println(&format!("\n{} {}", style("·").dim(), &notification.msg));
                     }
                     SystemNotificationType::CreditsExhausted => {
                         render_credits_exhausted_notification(notification);
@@ -300,7 +308,7 @@ pub fn render_message(message: &Message, debug: bool) {
             }
             MessageContent::Error(error) => {
                 hide_thinking();
-                println!("\n{} {}", danger("error:").bold(), &error.message);
+                locked_println(&format!("\n{} {}", danger("error:").bold(), &error.message));
             }
             _ => {
                 eprintln!("WARNING: Message content type could not be rendered");
@@ -321,18 +329,16 @@ fn print_assistant_group_header() {
     let label = style("shuckie ›").true_color(255, 206, 71).bold();
     let bg = "\x1b[48;2;45;38;18m";
     let reset = "\x1b[0m";
-    let term_width = console::Term::stdout()
-        .size_checked()
-        .map(|(_h, w)| w as usize)
-        .unwrap_or(80);
+    let left_width = left_pane_width();
     let visible_len = "shuckie ›".chars().count();
-    let pad = " ".repeat(term_width.saturating_sub(visible_len));
-    println!("\n{}{}{}{}", bg, label, pad, reset);
+    let pad = " ".repeat(left_width.saturating_sub(visible_len));
+    let s = format!("\n{}\n{}{}{}{}\n", TOOL_ICON, bg, label, pad, reset);
+    locked_write_raw(&s);
     STREAMING_AT_LINE_START.with(|s| s.set(true));
 }
 
 fn print_assistant_group_footer() {
-    println!();
+    locked_write_raw("\n");
 }
 
 pub fn render_user_message(text: &str) {
@@ -344,39 +350,54 @@ pub fn render_user_message(text: &str) {
 
     let term_width = console::Term::stdout()
         .size_checked()
-        .map(|(w, _)| w as usize)
+        .map(|(_, w)| w as usize)
         .unwrap_or(80);
+    let left_width = (term_width - 1) / 2;
 
     let full = format!("{}{}", prompt, text);
-    let display_lines: Vec<String> = wrap_lines(&full, term_width);
+    let display_lines: Vec<String> = wrap_lines(&full, left_width);
 
     let n = display_lines.len();
-    print!("\x1b[{}A", n);
+    let mut buf = String::new();
+    buf.push_str(&format!("\x1b[{}A", n));
     for line in &display_lines {
         let visible_len = line.chars().count();
-        let pad = term_width.saturating_sub(visible_len + 2);
-        print!("\r");
-        print!("{}{}  {}{}\x1b[K{}", bg, fg, line, " ".repeat(pad), reset);
-        print!("\n");
+        let pad = left_width.saturating_sub(visible_len + 2);
+        buf.push_str("\r");
+        buf.push_str(&format!(
+            "{}{}  {}{}\x1b[K{}",
+            bg,
+            fg,
+            line,
+            " ".repeat(pad),
+            reset
+        ));
+        buf.push_str("\n");
     }
-    let _ = std::io::stdout().flush();
+    locked_write_raw(&buf);
 }
 
 fn print_user_message_block(text: &str) {
     let bg = "\x1b[48;2;58;60;72m";
     let fg = "\x1b[38;2;200;202;210m";
     let reset = "\x1b[0m";
-    let term_width = console::Term::stdout()
-        .size_checked()
-        .map(|(w, _)| w as usize)
-        .unwrap_or(80);
-    println!();
+    let left_width = left_pane_width();
+    let mut buf = String::new();
+    buf.push('\n');
     for line in text.lines() {
         let visible_len = line.chars().count();
-        let pad = term_width.saturating_sub(visible_len + 2);
-        print!("{}{}  {}{}\x1b[K{}\n", bg, fg, line, " ".repeat(pad), reset);
+        let pad = left_width.saturating_sub(visible_len + 2);
+        buf.push_str(&format!(
+            "{}{}  {}{}\x1b[K{}\n",
+            bg,
+            fg,
+            line,
+            " ".repeat(pad),
+            reset
+        ));
     }
-    println!();
+    buf.push('\n');
+    locked_write_raw(&buf);
 }
 
 fn wrap_lines(text: &str, width: usize) -> Vec<String> {
@@ -422,6 +443,7 @@ pub fn render_message_streaming(
     group_header_shown: &mut bool,
     debug: bool,
 ) {
+    set_tool_pane_mode(false);
     if !message.is_user_visible() {
         return;
     }
@@ -433,7 +455,7 @@ pub fn render_message_streaming(
     for content in &message.content {
         if !matches!(content, MessageContent::Thinking(_)) {
             if *thinking_header_shown {
-                println!();
+                locked_write("\n");
             }
             *thinking_header_shown = false;
         }
@@ -465,36 +487,42 @@ pub fn render_message_streaming(
             MessageContent::ActionRequired(action) => {
                 flush_markdown_buffer(buffer, theme);
                 match &action.data {
-                    ActionRequiredData::ToolConfirmation { tool_name, .. } => {
-                        println!("action_required(tool_confirmation): {}", tool_name)
-                    }
+                    ActionRequiredData::ToolConfirmation { tool_name, .. } => locked_println(
+                        &format!("action_required(tool_confirmation): {}", tool_name),
+                    ),
                     ActionRequiredData::Elicitation { message, .. } => {
-                        println!("action_required(elicitation): {}", message)
+                        locked_println(&format!("action_required(elicitation): {}", message))
                     }
                     ActionRequiredData::ElicitationResponse { id, .. } => {
-                        println!("action_required(elicitation_response): {}", id)
+                        locked_println(&format!("action_required(elicitation_response): {}", id))
                     }
-                    ActionRequiredData::ToolConfirmationResponse { id, .. } => {
-                        println!("action_required(tool_confirmation_response): {}", id)
-                    }
+                    ActionRequiredData::ToolConfirmationResponse { id, .. } => locked_println(
+                        &format!("action_required(tool_confirmation_response): {}", id),
+                    ),
                 }
             }
             MessageContent::Image(image) => {
                 flush_markdown_buffer(buffer, theme);
-                println!("Image: [data: {}, type: {}]", image.data, image.mime_type);
+                locked_println(&format!(
+                    "Image: [data: {}, type: {}]",
+                    image.data, image.mime_type
+                ));
             }
             MessageContent::Thinking(t) => {
                 render_thinking_streaming(&t.thinking, buffer, thinking_header_shown, theme);
             }
             MessageContent::RedactedThinking(_) => {
                 flush_markdown_buffer(buffer, theme);
-                println!("\n{}", style("Thinking:").italic().true_color(84, 129, 153));
-                println!(
+                locked_println(&format!(
+                    "\n{}",
+                    style("Thinking:").italic().true_color(84, 129, 153)
+                ));
+                locked_println(&format!(
                     "{}",
                     style(" Thinking was redacted ")
                         .true_color(84, 129, 153)
                         .on_true_color(30, 46, 55)
-                );
+                ));
             }
             MessageContent::SystemNotification(notification) => {
                 match notification.notification_type {
@@ -506,7 +534,7 @@ pub fn render_message_streaming(
                     SystemNotificationType::InlineMessage => {
                         flush_markdown_buffer(buffer, theme);
                         hide_thinking();
-                        println!("\n{} {}", style("·").dim(), &notification.msg);
+                        locked_println(&format!("\n{} {}", style("·").dim(), &notification.msg));
                     }
                     SystemNotificationType::CreditsExhausted => {
                         flush_markdown_buffer(buffer, theme);
@@ -517,7 +545,7 @@ pub fn render_message_streaming(
             MessageContent::Error(error) => {
                 flush_markdown_buffer(buffer, theme);
                 hide_thinking();
-                println!("\n{} {}", danger("error:").bold(), &error.message);
+                locked_println(&format!("\n{} {}", danger("error:").bold(), &error.message));
             }
             _ => {
                 flush_markdown_buffer(buffer, theme);
@@ -538,12 +566,16 @@ fn reached_output_token_limit(message: &Message) -> bool {
 }
 
 fn render_output_token_limit_warning() {
-    println!("\n{}", warning(OUTPUT_TOKEN_LIMIT_WARNING));
+    locked_println(&format!("\n{}", warning(OUTPUT_TOKEN_LIMIT_WARNING)));
 }
 
 fn render_credits_exhausted_notification(notification: &SystemNotificationContent) {
     hide_thinking();
-    println!("\n{} {}", warning("warning:").bold(), &notification.msg);
+    locked_println(&format!(
+        "\n{} {}",
+        warning("warning:").bold(),
+        &notification.msg
+    ));
 
     if let Some(url) = notification
         .data
@@ -551,7 +583,7 @@ fn render_credits_exhausted_notification(notification: &SystemNotificationConten
         .and_then(|d| d.get("top_up_url"))
         .and_then(|v| v.as_str())
     {
-        println!("{} {}", style("top up:").dim(), accent(url));
+        locked_println(&format!("{} {}", style("top up:").dim(), accent(url)));
     }
 }
 
@@ -590,6 +622,7 @@ pub fn render_text(text: &str, color: Option<Color>, dim: bool) {
 }
 
 pub fn render_text_no_newlines(text: &str, color: Option<Color>, dim: bool) {
+    set_tool_pane_mode(false);
     if !std::io::stdout().is_terminal() {
         println!("{}", text);
         return;
@@ -601,31 +634,34 @@ pub fn render_text_no_newlines(text: &str, color: Option<Color>, dim: bool) {
     if let Some(color) = color {
         styled_text = styled_text.fg(color);
     }
-    print!("{}", styled_text);
+    let s = styled_text.to_string();
+    locked_write(&s);
 }
 
 pub fn render_enter_plan_mode() {
-    println!(
-        "\n{} {}\n",
-        accent("Entering plan mode.").bold(),
-        style("You can provide instructions to create a plan and then act on it. To exit early, type /endplan")
-            .dim()
+    locked_println(
+        &format!(
+            "\n{} {}\n",
+            accent("Entering plan mode.").bold(),
+            style("You can provide instructions to create a plan and then act on it. To exit early, type /endplan")
+                .dim()
+        ),
     );
 }
 
 pub fn render_act_on_plan() {
-    println!(
+    locked_println(&format!(
         "\n{}\n",
-        accent("Exiting plan mode and acting on the above plan").bold(),
-    );
+        accent("Exiting plan mode and acting on the above plan").bold()
+    ));
 }
 
 pub fn render_exit_plan_mode() {
-    println!("\n{}\n", accent("Exiting plan mode.").bold());
+    locked_println(&format!("\n{}\n", accent("Exiting plan mode.").bold()));
 }
 
 pub fn goose_mode_message(text: &str) {
-    println!("\n{} {}", accent("mode:"), text);
+    locked_println(&format!("\n{} {}", accent("mode:"), text));
 }
 
 fn should_show_thinking() -> bool {
@@ -637,7 +673,7 @@ fn should_show_thinking() -> bool {
 
 fn render_thinking(text: &str, theme: Theme) {
     if should_show_thinking() {
-        println!("\n{}", style("Thinking:").dim().italic());
+        locked_println(&format!("\n{}", style("Thinking:").dim().italic()));
         print_markdown(text, theme);
     }
 }
@@ -648,38 +684,65 @@ fn render_thinking_streaming(
     thinking_header_shown: &mut bool,
     _theme: Theme,
 ) {
+    if !should_show_thinking() {
+        return;
+    }
     if !*thinking_header_shown {
         flush_markdown_buffer(buffer, _theme);
-        println!("\n{}", style("Thinking:").italic().true_color(84, 129, 153));
+        locked_println(&format!(
+            "\n{}",
+            style("Thinking:").italic().true_color(84, 129, 153)
+        ));
         *thinking_header_shown = true;
     }
     let dim_color = "\x1b[38;2;84;129;153m";
     let bg_color = "\x1b[48;2;30;46;55m";
     let reset = "\x1b[0m";
-    for line in thinking.lines() {
-        println!("{}{} {}{}", bg_color, dim_color, line, reset);
+    let joined = thinking.lines().collect::<Vec<_>>().join(" ");
+    let w = left_pane_width();
+    let wrapped = wrap_ansi_text(&joined, w.saturating_sub(3));
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(left_margin_prefix().as_bytes());
+    for (i, line) in wrapped.lines().enumerate() {
+        if i > 0 {
+            let _ = stdout.write_all(b"\n");
+            let _ = stdout.write_all(left_margin_prefix().as_bytes());
+        }
+        let _ = write!(stdout, "{}{} {}{}", bg_color, dim_color, line, reset);
     }
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
 }
 
 thread_local! {
     static TOOL_START_TIMES: RefCell<HashMap<String, Instant>> = RefCell::new(HashMap::new());
+    static TOOL_NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
     TOOL_START_TIMES.with(|times| {
         times.borrow_mut().insert(req.id.clone(), Instant::now());
     });
+    if let Ok(call) = &req.tool_call {
+        let parts = ToolNameParts::from(call.name.as_ref());
+        TOOL_NAMES.with(|names| {
+            names
+                .borrow_mut()
+                .insert(req.id.clone(), parts.tool_name.to_string());
+        });
+    }
+    set_tool_pane_mode(true);
     match &req.tool_call {
         Ok(call) => {
             let parts = ToolNameParts::from(call.name.as_ref());
-            let base_name = parts.tool_name;
-            match base_name {
+            let base_name = normalize_tool_base(parts.tool_name);
+            match base_name.as_str() {
                 name if is_shell_tool_name(name) => render_shell_request(call, debug),
                 name if is_inline_tool_name(name) => render_inline_request(call, debug),
                 name if is_file_tool_name(name) => render_text_editor_request(call, debug),
                 "execute_typescript" | "execute_code" => render_execute_code_request(call, debug),
-                "delegate" => render_delegate_request(call, debug),
-                "subagent" => render_delegate_request(call, debug),
+                "delegate" | "subagent" => render_delegate_request(call, debug),
                 "todo_write" => render_todo_request(call, debug),
                 "ask_user_question" => render_ask_user_question_request(call, debug),
                 "load" => {}
@@ -688,10 +751,13 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
         }
         Err(e) => print_markdown(&e.to_string(), theme),
     }
+    set_tool_pane_mode(false);
 }
 
 fn render_tool_response(resp: &ToolResponse, debug: bool) {
     let config = Config::global();
+
+    let tool_name = TOOL_NAMES.with(|names| names.borrow_mut().remove(&resp.id));
 
     let elapsed = TOOL_START_TIMES.with(|times| {
         times
@@ -700,8 +766,38 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
             .map(|start| start.elapsed())
     });
 
+    let is_file_tool = tool_name.as_deref().is_some_and(|n| is_file_tool_name(n));
+
+    if is_file_tool {
+        if let Ok(result) = &resp.tool_result {
+            for content in &result.content {
+                if let rmcp::model::ContentBlock::Text(t) = content {
+                    push_agent_pane_content("main", &t.text);
+                }
+            }
+        }
+    }
+
+    set_tool_pane_mode(!is_file_tool);
     match &resp.tool_result {
         Ok(result) => {
+            if is_file_tool {
+                if let Some(dur) = elapsed {
+                    let time_color = "\x1b[38;2;120;125;140m";
+                    let reset = "\x1b[0m";
+                    let time_text = format!("⏱ {}", format_runtime(dur));
+                    let visible_len = 2 + time_text.chars().count();
+                    let left_width = left_pane_width();
+                    let pad = " ".repeat(left_width.saturating_sub(visible_len));
+                    let s = format!(
+                        "{}{} {}{}{}{}\n\n",
+                        TOOL_RESPONSE_BG, TREE_ANGLE, time_color, time_text, pad, reset
+                    );
+                    locked_write_raw_ts(&s);
+                }
+                set_tool_pane_mode(false);
+                return;
+            }
             for content in &result.content {
                 let annotations = match content {
                     rmcp::model::ContentBlock::Text(t) => t.annotations.as_ref(),
@@ -730,28 +826,28 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
                 }
 
                 if debug {
-                    println!("{:#?}", content);
+                    locked_println(&format!("{:#?}", content));
                 } else if let Some(text) = content.as_text() {
                     print_tool_output(&text.text);
                 }
             }
         }
         Err(e) => {
+            if is_file_tool {
+                set_tool_pane_mode(true);
+            }
             let err_text = e.to_string();
             let visible_len = 2 + err_text.chars().count();
-            let width = Term::stdout()
-                .size_checked()
-                .map(|(_, w)| w as usize)
-                .unwrap_or(80);
-            let pad = " ".repeat(width.saturating_sub(visible_len));
-            println!(
-                "{}{} {}{}{}",
+            let left_width = left_pane_width();
+            let pad = " ".repeat(left_width.saturating_sub(visible_len));
+            locked_write_raw_ts(&format!(
+                "{}{} {}{}{}\n",
                 TOOL_RESPONSE_BG,
                 TREE_ANGLE,
                 style(&err_text).red().dim(),
                 pad,
                 "\x1b[0m"
-            );
+            ));
         }
     }
 
@@ -760,17 +856,14 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
         let reset = "\x1b[0m";
         let time_text = format!("⏱ {}", format_runtime(dur));
         let visible_len = 2 + time_text.chars().count();
-        let width = Term::stdout()
-            .size_checked()
-            .map(|(_, w)| w as usize)
-            .unwrap_or(80);
-        let pad = " ".repeat(width.saturating_sub(visible_len));
-        println!(
-            "{}{} {}{}{}{}",
+        let left_width = left_pane_width();
+        let pad = " ".repeat(left_width.saturating_sub(visible_len));
+        locked_write_raw_ts(&format!(
+            "{}{} {}{}{}{}\n\n",
             TOOL_RESPONSE_BG, TREE_ANGLE, time_color, time_text, pad, reset
-        );
-        println!();
+        ));
     }
+    set_tool_pane_mode(false);
 }
 
 pub(super) fn sanitize_terminal_line(line: &str) -> String {
@@ -781,7 +874,7 @@ pub(super) fn sanitize_terminal_line(line: &str) -> String {
     ANSI_RE.replace_all(&stripped, "").to_string()
 }
 
-fn print_tool_output_line(line: &str, is_last: bool) {
+fn print_tool_output_line(line: &str, is_last: bool, buf: &mut String) {
     let sanitized = sanitize_terminal_line(line);
     let colored = color_json_line(&color_quotes(&color_paths(&color_urls(&sanitized))));
     let tree = if is_last { TREE_ANGLE } else { TREE_PIPE };
@@ -790,28 +883,30 @@ fn print_tool_output_line(line: &str, is_last: bool) {
         .size_checked()
         .map(|(_, w)| w as usize)
         .unwrap_or(80);
-    let pad = " ".repeat(width.saturating_sub(visible_len));
-    println!(
-        "{}{} {}{}{}",
+    let left_width = (width - 1) / 2;
+    let pad = " ".repeat(left_width.saturating_sub(visible_len));
+    buf.push_str(&format!(
+        "{}{} {}{}{}\n",
         TOOL_RESPONSE_BG, tree, colored, pad, "\x1b[0m"
-    );
+    ));
 }
 
 fn print_tool_output(text: &str) {
-    let width = Term::stdout()
-        .size_checked()
-        .map(|(_, w)| w as usize)
-        .unwrap_or(80);
+    let left_width = left_pane_width();
+    let mut buf = String::new();
     if text.is_empty() {
-        let pad = " ".repeat(width.saturating_sub(14));
-        println!(
-            "{}{} (no output){}{}",
+        let pad = " ".repeat(left_width.saturating_sub(14));
+        buf.push_str(&format!(
+            "{}{} (no output){}{}\n",
             TOOL_RESPONSE_BG, TREE_ANGLE, pad, "\x1b[0m"
-        );
+        ));
+        locked_write_raw_ts(&buf);
         return;
     }
     if !std::io::stdout().is_terminal() {
-        print!("{}", text);
+        let _guard = STDOUT_LOCK.lock().unwrap();
+        let _ = std::io::stdout().write_all(text.as_bytes());
+        let _ = std::io::stdout().flush();
         return;
     }
     let formatted = try_format_json(text);
@@ -823,48 +918,64 @@ fn print_tool_output(text: &str) {
     };
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
-        let pad = " ".repeat(width.saturating_sub(14));
-        println!(
-            "{}{} (no output){}{}",
+        let pad = " ".repeat(left_width.saturating_sub(14));
+        buf.push_str(&format!(
+            "{}{} (no output){}{}\n",
             TOOL_RESPONSE_BG, TREE_ANGLE, pad, "\x1b[0m"
-        );
+        ));
     } else if lines.len() <= max_lines {
         for (idx, line) in lines.iter().enumerate() {
-            print_tool_output_line(line, idx == lines.len() - 1);
+            print_tool_output_line(line, idx == lines.len() - 1, &mut buf);
         }
     } else {
         let head = max_lines / 2;
         let tail = max_lines - head;
         for line in &lines[..head] {
-            print_tool_output_line(line, false);
+            print_tool_output_line(line, false, &mut buf);
         }
         let hidden_msg = format!(
             "... ({} lines hidden, /toggle to show all)",
             lines.len() - head - tail
         );
         let hidden_visible = 2 + hidden_msg.chars().count();
-        let pad = " ".repeat(width.saturating_sub(hidden_visible));
-        println!(
-            "{}{} {}{}{}",
+        let pad = " ".repeat(left_width.saturating_sub(hidden_visible));
+        buf.push_str(&format!(
+            "{}{} {}{}{}\n",
             TOOL_RESPONSE_BG,
             TREE_PIPE,
             style(&hidden_msg).dim().italic(),
             pad,
             "\x1b[0m"
-        );
+        ));
         for (idx, line) in lines[lines.len() - tail..].iter().enumerate() {
-            print_tool_output_line(line, idx == tail - 1);
+            print_tool_output_line(line, idx == tail - 1, &mut buf);
         }
+    }
+    locked_write_raw_ts(&buf);
+}
+
+fn normalize_tool_base(name: &str) -> String {
+    let trimmed = name.trim();
+    let stripped = trimmed
+        .strip_prefix("functions.")
+        .or_else(|| trimmed.strip_prefix("functions:"))
+        .unwrap_or(trimmed);
+    if let Some((_, tool)) = stripped.split_once("__") {
+        tool.to_string()
+    } else if let Some((_, tool)) = stripped.rsplit_once('.') {
+        tool.to_string()
+    } else {
+        stripped.to_string()
     }
 }
 
 fn is_shell_tool_name(name: &str) -> bool {
-    matches!(name, "shell")
+    normalize_tool_base(name) == "shell"
 }
 
 fn is_inline_tool_name(name: &str) -> bool {
     matches!(
-        name,
+        normalize_tool_base(name).as_str(),
         "tree"
             | "list_directory"
             | "list_directory_with_sizes"
@@ -877,12 +988,13 @@ fn is_inline_tool_name(name: &str) -> bool {
 
 fn is_file_tool_name(name: &str) -> bool {
     matches!(
-        name,
+        normalize_tool_base(name).as_str(),
         "write"
             | "edit"
             | "read"
             | "read_file"
             | "read_multiple_files"
+            | "read_image"
             | "write_file"
             | "edit_file"
             | "create_directory"
@@ -896,7 +1008,8 @@ fn is_file_tool_name(name: &str) -> bool {
 }
 
 pub fn render_error(message: &str) {
-    println!("\n  {} {}\n", danger("error:").bold(), message);
+    set_tool_pane_mode(false);
+    locked_println(&format!("\n  {} {}\n", danger("error:").bold(), message));
 }
 
 pub fn render_prompts(prompts: &HashMap<String, Vec<String>>) {
@@ -1001,23 +1114,74 @@ fn render_text_editor_request(call: &CallToolRequestParams, debug: bool) {
         None => format!("{}{}{}", grey, parts.tool_name, reset),
     };
 
-    println!();
     if let Some(args) = &call.arguments {
-        let path_val = args.get("path").and_then(|v| v.as_str());
+        let path_val = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("source").and_then(|v| v.as_str()));
         if let Some(path) = path_val {
+            let is_url = path.starts_with("http://") || path.starts_with("https://");
+            let abs_path = if is_url || path.starts_with('/') {
+                path.to_string()
+            } else {
+                std::env::current_dir()
+                    .map(|d| d.join(path).display().to_string())
+                    .unwrap_or_else(|_| path.to_string())
+            };
+            let op = match parts.tool_name {
+                "write" | "write_file" | "create_directory" => "create",
+                "edit" | "edit_file" => "edit",
+                "read" | "read_file" | "read_multiple_files" | "read_image" => "read",
+                _ => "",
+            };
+            set_right_pane_path_op(&abs_path, op);
+            set_agent_pane_path_op("main", &abs_path, op);
+
+            match parts.tool_name {
+                "write" | "write_file" => {
+                    if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
+                        push_agent_pane_content_added("main", content);
+                    }
+                }
+                "edit" | "edit_file" => {
+                    if let Some(new_content) = args.get("new_string").and_then(|v| v.as_str()) {
+                        push_agent_pane_line("main", "--- edit (new) ---");
+                        push_agent_pane_content_added("main", new_content);
+                    } else if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
+                        push_agent_pane_content_added("main", content);
+                    }
+                }
+                _ => {}
+            }
+
             let display = shorten_path(path, debug);
-            println!(
-                "{} {} {} {}",
+            let mut buf = String::new();
+            if parts.tool_name == "read"
+                || parts.tool_name == "read_file"
+                || parts.tool_name == "read_multiple_files"
+            {
+                buf.push('\n');
+            }
+            let path_label = if parts.tool_name == "read_image" {
+                "source"
+            } else {
+                "path"
+            };
+            buf.push_str(&format!(
+                "{} {} {} {}\n",
                 dot,
                 label,
-                style("path").dim(),
+                style(path_label).dim(),
                 color_quotes(&color_paths(&color_urls(&display)))
-            );
+            ));
+            locked_write(&buf);
         } else {
-            println!("{} {}", dot, label);
+            let s = format!("{} {}\n", dot, label);
+            locked_write(&s);
         }
     } else {
-        println!("{} {}", dot, label);
+        let s = format!("{} {}\n", dot, label);
+        locked_write(&s);
     }
 }
 
@@ -1127,21 +1291,27 @@ fn render_shell_request(call: &CallToolRequestParams, debug: bool) {
 
     let extra_params = format_shell_extra_params_inline(&call.arguments, debug);
 
-    println!();
-    println!();
+    let mut buf = String::new();
+    buf.push_str("\n\n");
     if command.is_empty() && extra_params.is_empty() {
-        println!("{} {}", dot, label);
+        buf.push_str(&format!("{} {}\n", dot, label));
     } else if extra_params.is_empty() {
-        println!("{} {} {}", dot, label, color_shell_command(command));
+        buf.push_str(&format!(
+            "{} {} {}\n",
+            dot,
+            label,
+            color_shell_command(command)
+        ));
     } else {
-        println!(
-            "{} {} {} {}",
+        buf.push_str(&format!(
+            "{} {} {} {}\n",
             dot,
             label,
             color_shell_command(command),
             extra_params
-        );
+        ));
     }
+    locked_write(&buf);
 }
 
 fn render_execute_code_request(call: &CallToolRequestParams, debug: bool) {
@@ -1158,14 +1328,15 @@ fn render_execute_code_request(call: &CallToolRequestParams, debug: bool) {
 
     let count = tool_graph.len();
     let plural = if count == 1 { "" } else { "s" };
-    println!();
-    println!(
-        "  {} {} {} tool call{}",
+    let mut buf = String::new();
+    buf.push('\n');
+    buf.push_str(&format!(
+        "  {} {} {} tool call{}\n",
         style("▸").dim(),
         style("execute").dim(),
         style(count).dim(),
         plural,
-    );
+    ));
 
     for (i, node) in tool_graph.iter().filter_map(Value::as_object).enumerate() {
         let tool = node
@@ -1189,13 +1360,13 @@ fn render_execute_code_request(call: &CallToolRequestParams, debug: bool) {
         } else {
             format!(" (uses {})", deps.join(", "))
         };
-        println!(
-            "    {}. {} {}{}",
+        buf.push_str(&format!(
+            "    {}. {} {}{}\n",
             style(i + 1).dim(),
             style(tool).dim(),
             style(desc).dim(),
             style(deps_str).dim()
-        );
+        ));
     }
 
     let code = call
@@ -1205,8 +1376,10 @@ fn render_execute_code_request(call: &CallToolRequestParams, debug: bool) {
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty());
     if code.is_some_and(|_| debug) {
-        println!("{}", code.unwrap_or_default());
+        buf.push_str(code.unwrap_or_default());
+        buf.push('\n');
     }
+    locked_write(&buf);
 }
 
 fn render_delegate_request(call: &CallToolRequestParams, debug: bool) {
@@ -1251,30 +1424,32 @@ fn render_ask_user_question_request(call: &CallToolRequestParams, _debug: bool) 
         })
         .unwrap_or_default();
 
-    println!();
+    let mut buf = String::new();
+    buf.push('\n');
     if question.is_empty() && options.is_empty() {
-        println!("{} {}", dot, label);
+        buf.push_str(&format!("{} {}\n", dot, label));
     } else if !question.is_empty() && options.is_empty() {
-        println!(
-            "{} {} {}",
+        buf.push_str(&format!(
+            "{} {} {}\n",
             dot,
             label,
             color_quotes(&color_paths(&color_urls(question)))
-        );
+        ));
     } else {
         let opts_str = options
             .iter()
             .map(|o| color_quotes(&color_paths(&color_urls(o))))
             .collect::<Vec<_>>()
             .join(" | ");
-        println!(
-            "{} {} {} {}",
+        buf.push_str(&format!(
+            "{} {} {} {}\n",
             dot,
             label,
             color_quotes(&color_paths(&color_urls(question))),
             style(&format!("[{}]", opts_str)).dim()
-        );
+        ));
     }
+    locked_write(&buf);
 }
 
 fn render_todo_request(call: &CallToolRequestParams, _debug: bool) {
@@ -1296,8 +1471,6 @@ fn render_todo_request(call: &CallToolRequestParams, _debug: bool) {
                 || l.starts_with("- [X]")
                 || l.starts_with("- [~]")
                 || l.starts_with("- [ ]")
-                || l.starts_with("- ")
-                || l.starts_with("* ")
         })
         .collect();
 
@@ -1308,14 +1481,16 @@ fn render_todo_request(call: &CallToolRequestParams, _debug: bool) {
         if count == 1 { "" } else { "s" }
     );
 
-    println!();
-    println!(
-        "{} {}",
+    let mut buf = String::new();
+    buf.push('\n');
+    buf.push_str(&format!(
+        "{} {}\n",
         dot,
         style(&header).true_color(180, 185, 195).bold()
-    );
+    ));
 
     if count == 0 {
+        locked_write(&buf);
         return;
     }
 
@@ -1351,28 +1526,23 @@ fn render_todo_request(call: &CallToolRequestParams, _debug: bool) {
                 pending_text_color,
                 rest.trim().to_string(),
             )
-        } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            (
-                format!("{}○{}", grey, reset),
-                pending_text_color,
-                rest.trim().to_string(),
-            )
         } else {
             continue;
         };
 
         let num = format!("{}.", i + 1);
         let colored_text = color_quotes(&color_paths(&color_urls(&text)));
-        println!(
-            "  {} {} {}{}{}{}",
+        buf.push_str(&format!(
+            "  {} {} {}{}{}{}\n",
             tree,
             check,
             grey,
             num,
             reset,
             format!("{}{}{}", text_color, colored_text, reset)
-        );
+        ));
     }
+    locked_write(&buf);
 }
 
 fn render_inline_request(call: &CallToolRequestParams, debug: bool) {
@@ -1395,12 +1565,14 @@ fn render_inline_request(call: &CallToolRequestParams, debug: bool) {
     };
 
     let params_str = format_inline_params(&call.arguments, debug);
-    println!();
+    let mut buf = String::new();
+    buf.push('\n');
     if params_str.is_empty() {
-        println!("{} {}", dot, label);
+        buf.push_str(&format!("{} {}\n", dot, label));
     } else {
-        println!("{} {} {}", dot, label, params_str);
+        buf.push_str(&format!("{} {} {}\n", dot, label, params_str));
     }
+    locked_write(&buf);
 }
 
 fn render_default_request(call: &CallToolRequestParams, debug: bool) {
@@ -1445,13 +1617,56 @@ pub fn render_subagent_tool_call(
             return render_subagent_tool_graph(subagent_id, tool_graph);
         }
     }
+
+    let parts = ToolNameParts::from(tool_name);
+    if is_file_tool_name(parts.tool_name) {
+        if let Some(args) = arguments {
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                let abs_path = if path.starts_with('/') {
+                    path.to_string()
+                } else {
+                    std::env::current_dir()
+                        .map(|d| d.join(path).display().to_string())
+                        .unwrap_or_else(|_| path.to_string())
+                };
+                let sub_op = match parts.tool_name {
+                    "write" | "write_file" | "create_directory" => "create",
+                    "edit" | "edit_file" => "edit",
+                    "read" | "read_file" | "read_multiple_files" | "read_image" => "read",
+                    _ => "",
+                };
+                set_agent_pane_path_op(subagent_id, &abs_path, sub_op);
+
+                match parts.tool_name {
+                    "write" | "write_file" => {
+                        if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
+                            push_agent_pane_content_added(subagent_id, content);
+                        }
+                    }
+                    "edit" | "edit_file" => {
+                        if let Some(new_content) = args.get("new_string").and_then(|v| v.as_str()) {
+                            push_agent_pane_line(subagent_id, "--- edit (new) ---");
+                            push_agent_pane_content_added(subagent_id, new_content);
+                        } else if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
+                            push_agent_pane_content_added(subagent_id, content);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let tool_header = format!(
         "  {} {}",
         style("▸").dim(),
         style(format_subagent_tool_call_message(subagent_id, tool_name)).dim(),
     );
-    println!();
-    println!("{}", tool_header);
+    let mut buf = String::new();
+    buf.push('\n');
+    buf.push_str(&tool_header);
+    buf.push('\n');
+    locked_write(&buf);
     print_params(&arguments.cloned(), 1, debug);
 }
 
@@ -1459,15 +1674,16 @@ fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
     let short_id = subagent_id.rsplit('_').next().unwrap_or(subagent_id);
     let count = tool_graph.len();
     let plural = if count == 1 { "" } else { "s" };
-    println!();
-    println!(
-        "  {} {} {} {} tool call{}",
+    let mut buf = String::new();
+    buf.push('\n');
+    buf.push_str(&format!(
+        "  {} {} {} {} tool call{}\n",
         style("▸").dim(),
         style(format!("[subagent:{}]", short_id)).dim(),
         style("execute_typescript").dim(),
         style(count).dim(),
         plural,
-    );
+    ));
 
     for (i, node) in tool_graph.iter().filter_map(Value::as_object).enumerate() {
         let tool = node
@@ -1491,14 +1707,15 @@ fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
         } else {
             format!(" (uses {})", deps.join(", "))
         };
-        println!(
-            "    {}. {} {}{}",
+        buf.push_str(&format!(
+            "    {}. {} {}{}\n",
             style(i + 1).dim(),
             style(tool).dim(),
             style(desc).dim(),
             style(deps_str).dim()
-        );
+        ));
     }
+    locked_write(&buf);
 }
 
 pub fn print_response_separator() {
@@ -1510,8 +1727,12 @@ pub fn print_response_separator() {
         .size_checked()
         .map(|(_h, w)| w as usize)
         .unwrap_or(80);
-    let sep = "═".repeat(width);
-    println!("{}{}{}", "\x1b[38;2;60;60;60m", sep, "\x1b[0m");
+    let left_width = (width - 1) / 2;
+    let sep = "═".repeat(left_width);
+    let s = format!("{}{}{}\n", "\x1b[38;2;60;60;60m", sep, "\x1b[0m");
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let _ = stdout.write_all(left_margin_prefix().as_bytes());
+    let _ = stdout.write_all(s.as_bytes());
     let _ = stdout.flush();
 }
 
@@ -1551,9 +1772,10 @@ pub fn notify_response_complete() {
 
 // Helper functions
 
+const TOOL_ICON: &str = "            \x1b[48;2;51;50;49m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;214;165;81m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;254;221;57m▀\x1b[0m\x1b[38;2;54;54;54m\x1b[48;2;211;163;81m▀\x1b[0m\x1b[48;2;54;54;54m▀\x1b[0m      \n           \x1b[38;2;51;50;49m\x1b[48;2;52;51;49m▀\x1b[0m\x1b[38;2;214;165;81m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;251;219;56m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;52;51;49m▀\x1b[0m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;251;219;56m\x1b[48;2;252;219;57m▀\x1b[0m\x1b[38;2;54;54;54m\x1b[48;2;81;81;81m▀\x1b[0m\x1b[48;2;53;53;53m▀\x1b[0m    \n           \x1b[38;2;52;51;49m\x1b[48;2;51;50;49m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;214;165;82m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;214;165;81m▀\x1b[0m\x1b[38;2;251;219;56m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;52;51;49m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;253;220;57m▀\x1b[0m\x1b[38;2;251;219;56m\x1b[48;2;163;98;65m▀\x1b[0m\x1b[48;2;53;53;53m▀\x1b[0m    \n           \x1b[38;2;50;49;49m▀\x1b[0m\x1b[38;2;165;100;66m\x1b[48;2;51;50;49m▀\x1b[0m\x1b[48;2;214;165;82m▀\x1b[0m\x1b[38;2;213;163;81m\x1b[48;2;214;165;82m▀\x1b[0m\x1b[38;2;165;99;66m\x1b[48;2;211;163;81m▀\x1b[0m\x1b[38;2;163;98;65m\x1b[48;2;54;54;54m▀\x1b[0m\x1b[38;2;49;49;49m▀\x1b[0m\x1b[38;2;53;53;53m▀\x1b[0m     \n         \x1b[48;2;49;49;49m▀\x1b[0m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[48;2;50;49;49m▀\x1b[0m\x1b[38;2;51;50;49m\x1b[48;2;165;100;66m▀\x1b[0m\x1b[48;2;214;165;82m▀\x1b[0m\x1b[48;2;211;163;81m▀\x1b[0m\x1b[48;2;54;54;54m▀\x1b[0m        \n      \x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;84;84;83m▀\x1b[0m\x1b[38;2;51;49;49m\x1b[48;2;246;228;179m▀\x1b[0m\x1b[38;2;221;73;89m\x1b[48;2;221;75;90m▀\x1b[0m\x1b[38;2;181;68;75m\x1b[48;2;211;196;139m▀\x1b[0m\x1b[38;2;213;196;138m\x1b[48;2;84;83;82m▀\x1b[0m\x1b[38;2;165;100;66m\x1b[48;2;214;165;82m▀\x1b[0m\x1b[38;2;214;165;82m\x1b[48;2;211;163;82m▀\x1b[0m\x1b[38;2;211;163;81m\x1b[48;2;84;83;82m▀\x1b[0m\x1b[38;2;54;54;54m\x1b[48;2;211;195;138m▀\x1b[0m\x1b[48;2;54;54;54m▀\x1b[0m       \n     \x1b[48;2;51;49;49m▀\x1b[0m\x1b[38;2;52;51;51m\x1b[48;2;222;76;91m▀\x1b[0m\x1b[38;2;247;231;181m\x1b[48;2;245;228;179m▀\x1b[0m\x1b[38;2;246;228;179m\x1b[48;2;181;66;74m▀\x1b[0m\x1b[38;2;221;73;89m\x1b[48;2;222;74;90m▀\x1b[0m\x1b[38;2;182;68;75m\x1b[48;2;221;73;89m▀\x1b[0m\x1b[38;2;244;228;179m\x1b[48;2;182;68;75m▀\x1b[0m\x1b[38;2;82;82;82m\x1b[48;2;247;231;181m▀\x1b[0m\x1b[38;2;83;83;82m\x1b[48;2;247;231;181m▀\x1b[0m\x1b[38;2;149;149;100m\x1b[48;2;245;228;179m▀\x1b[0m\x1b[38;2;245;228;179m\x1b[48;2;181;66;74m▀\x1b[0m\x1b[38;2;121;65;56m\x1b[48;2;219;73;89m▀\x1b[0m\x1b[48;2;54;54;54m▀\x1b[0m      \n\x1b[48;2;50;49;49m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;165;100;66m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;214;165;82m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;214;165;82m▀\x1b[0m\x1b[38;2;52;51;51m\x1b[48;2;211;163;82m▀\x1b[0m\x1b[38;2;245;228;179m\x1b[48;2;84;84;83m▀\x1b[0m\x1b[38;2;124;66;57m\x1b[48;2;245;228;179m▀\x1b[0m\x1b[38;2;222;74;90m\x1b[48;2;123;66;57m▀\x1b[0m\x1b[38;2;222;76;91m\x1b[48;2;181;66;74m▀\x1b[0m\x1b[38;2;247;231;181m\x1b[48;2;222;74;90m▀\x1b[0m\x1b[38;2;246;228;179m\x1b[48;2;221;73;89m▀\x1b[0m\x1b[38;2;221;73;89m\x1b[48;2;181;66;74m▀\x1b[0m\x1b[48;2;181;66;74m▀\x1b[0m\x1b[38;2;181;66;74m\x1b[48;2;222;74;90m▀\x1b[0m\x1b[38;2;181;66;74m\x1b[48;2;222;76;91m▀\x1b[0m\x1b[38;2;220;73;89m\x1b[48;2;245;228;179m▀\x1b[0m\x1b[48;2;124;68;58m▀\x1b[0m\x1b[38;2;211;195;138m\x1b[48;2;213;196;138m▀\x1b[0m\x1b[38;2;53;53;53m\x1b[48;2;163;98;65m▀\x1b[0m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[48;2;54;54;54m▀\x1b[0m \n\x1b[38;2;51;50;49m▀\x1b[0m\x1b[38;2;214;165;82m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;214;165;82m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;211;163;81m\x1b[48;2;53;53;53m▀\x1b[0m\x1b[38;2;49;49;49m▀\x1b[0m\x1b[38;2;51;51;50m▀\x1b[0m\x1b[38;2;212;195;138m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;123;66;57m\x1b[48;2;51;49;49m▀\x1b[0m\x1b[38;2;181;66;74m\x1b[48;2;180;66;73m▀\x1b[0m\x1b[38;2;180;66;73m\x1b[48;2;124;68;58m▀\x1b[0m\x1b[38;2;124;68;58m\x1b[48;2;211;196;139m▀\x1b[0m\x1b[38;2;247;231;181m\x1b[48;2;82;82;82m▀\x1b[0m\x1b[38;2;245;228;179m\x1b[48;2;84;84;83m▀\x1b[0m\x1b[38;2;123;66;57m\x1b[48;2;245;228;179m▀\x1b[0m\x1b[38;2;181;66;74m\x1b[48;2;123;66;57m▀\x1b[0m\x1b[48;2;180;66;73m▀\x1b[0m\x1b[38;2;124;68;58m\x1b[48;2;121;65;56m▀\x1b[0m\x1b[38;2;213;196;138m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;166;100;65m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;51;50;49m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;214;165;81m▀\x1b[0m\x1b[38;2;253;220;57m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;163;98;65m\x1b[48;2;251;219;56m▀\x1b[0m\x1b[48;2;54;54;54m▀\x1b[0m\n      \x1b[48;2;50;49;49m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;166;100;65m▀\x1b[0m\x1b[38;2;49;49;49m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;82;82;82m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;84;83;82m\x1b[48;2;255;222;57m▀\x1b[0m\x1b[38;2;214;165;82m\x1b[48;2;252;219;57m▀\x1b[0m\x1b[38;2;211;163;82m\x1b[48;2;81;81;81m▀\x1b[0m\x1b[38;2;82;81;81m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;121;65;56m\x1b[48;2;54;54;54m▀\x1b[0m\x1b[38;2;49;49;49m▀\x1b[0m\x1b[38;2;54;54;54m▀\x1b[0m   \x1b[38;2;49;49;49m▀\x1b[0m\x1b[38;2;49;49;49m▀\x1b[0m\x1b[38;2;54;54;54m▀\x1b[0m \n      \x1b[38;2;52;51;49m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;255;222;57m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;254;221;57m\x1b[48;2;49;49;49m▀\x1b[0m\x1b[38;2;211;163;81m\x1b[48;2;54;54;54m▀\x1b[0m\x1b[38;2;49;49;49m▀\x1b[0m\x1b[38;2;54;54;54m▀\x1b[0m";
+
 fn print_tool_header(call: &CallToolRequestParams) {
     let parts = ToolNameParts::from(call.name.as_ref());
-    let dot = "\x1b[38;2;95;175;120m\u{23fa}\x1b[0m";
     let grey = "\x1b[38;2;180;185;195m";
     let purple = "\x1b[38;2;180;160;220m";
     let reset = "\x1b[0m";
@@ -1571,9 +1793,12 @@ fn print_tool_header(call: &CallToolRequestParams) {
         }
         None => format!("{}{}{}", grey, parts.tool_name, reset),
     };
-    println!();
-    println!();
-    println!("{} {}", dot, label);
+    let left_width = left_pane_width();
+    let vis = visible_len(&label);
+    let pad = " ".repeat(left_width.saturating_sub(vis));
+    let ts = timestamp_prefix();
+    let s = format!("\n\n{}{}{}{}\n", ts, label, pad, "\x1b[0m");
+    locked_write_raw(&s);
 }
 
 const TREE_PIPE: &str = "\x1b[38;2;120;125;140m│\x1b[0m";
@@ -1583,6 +1808,645 @@ const TOOL_RESPONSE_BG: &str = "\x1b[48;2;38;40;48m";
 static INPUT_WRAP_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PREV_QUEUED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static INPUT_CURSOR_COL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+static RIGHT_PANE_FLASH_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RIGHT_PANE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static RIGHT_PANE_LAST_WIDTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static RIGHT_PANE_LAST_HEIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+static STORED_TERM_WIDTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STORED_TERM_HEIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STORED_SCROLL_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+static LEFT_BOTTOM_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static LEFT_BOTTOM_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn push_left_bottom_line(line: String) {
+    LEFT_BOTTOM_LINES.lock().unwrap().push(line);
+    LEFT_BOTTOM_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn clear_left_bottom() {
+    LEFT_BOTTOM_LINES.lock().unwrap().clear();
+    LEFT_BOTTOM_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn left_bottom_height(total: usize) -> usize {
+    let h = total / 3;
+    h.max(3)
+}
+
+fn left_top_end() -> usize {
+    let se = stored_scroll_end();
+    let lb = left_bottom_height(se);
+    se.saturating_sub(lb + 1)
+}
+
+pub fn update_stored_term_width() {
+    if let Some((h, w)) = Term::stdout().size_checked() {
+        STORED_TERM_WIDTH.store(w as usize, std::sync::atomic::Ordering::Relaxed);
+        STORED_TERM_HEIGHT.store(h as usize, std::sync::atomic::Ordering::Relaxed);
+        let h = h as usize;
+        let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let queued = queued_message_count();
+        let scroll_end = h.saturating_sub(7 + wrap + queued).max(1);
+        STORED_SCROLL_END.store(scroll_end, std::sync::atomic::Ordering::Relaxed);
+        LEFT_BOTTOM_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn stored_scroll_end() -> usize {
+    let se = STORED_SCROLL_END.load(std::sync::atomic::Ordering::Relaxed);
+    if se >= 1 {
+        se
+    } else {
+        24
+    }
+}
+
+/// Global mutex to serialize all terminal output writes.
+/// Prevents race conditions between the 120ms context bar refresh loop
+/// (running on a separate tokio task) and streaming text on the main thread.
+static STDOUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Write a string to stdout while holding the global lock.
+/// Use this for all terminal writes that set/clear margins or cursor position.
+pub fn locked_print(s: &str) {
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(s.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn prepend_ts_to_lines(s: &str) -> String {
+    let ts = timestamp_prefix();
+    let ts_len = visible_len(&ts);
+    let w = left_pane_width();
+    let inner = w.saturating_sub(ts_len);
+    let mut result = String::new();
+    for line in s.split_inclusive('\n') {
+        let has_nl = line.ends_with('\n');
+        let body = if has_nl {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        let wrapped = wrap_ansi_line(body, inner);
+        for sub in wrapped.split('\n') {
+            result.push_str(&ts);
+            let pad = w.saturating_sub(ts_len + visible_len(sub));
+            result.push_str(sub);
+            if pad > 0 {
+                result.push_str(&" ".repeat(pad));
+            }
+            result.push('\n');
+        }
+        if !has_nl {
+            result.pop();
+        }
+    }
+    result
+}
+
+thread_local! {
+    static IN_TOOL_PANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_tool_pane_mode(on: bool) {
+    IN_TOOL_PANE.with(|f| f.set(on));
+}
+
+fn is_tool_pane_mode() -> bool {
+    IN_TOOL_PANE.with(|f| f.get())
+}
+
+fn strip_trailing_ansi_whitespace(s: &str) -> String {
+    let mut chars: Vec<char> = s.chars().collect();
+    while let Some(&last) = chars.last() {
+        if last == ' ' || last == '\t' {
+            chars.pop();
+        } else if last == 'm' {
+            let mut i = chars.len();
+            let mut found_esc = false;
+            while i > 0 {
+                i -= 1;
+                if chars[i] == '\x1b' {
+                    found_esc = true;
+                    break;
+                }
+                if !chars[i].is_ascii_alphanumeric() && chars[i] != ';' && chars[i] != '[' {
+                    break;
+                }
+            }
+            if found_esc {
+                chars.truncate(i);
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    chars.into_iter().collect()
+}
+
+fn push_to_left_bottom(text: &str) {
+    let lw = left_pane_width();
+    let ts = timestamp_prefix();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let trimmed = strip_trailing_ansi_whitespace(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let prefixed = format!("{}{}", ts, trimmed);
+        let wrapped = wrap_ansi_line(&prefixed, lw);
+        for sub in wrapped.split('\n') {
+            if sub.is_empty() {
+                continue;
+            }
+            push_left_bottom_line(sub.to_string());
+        }
+    }
+}
+
+/// Write a line to stdout with margins ensured and the global lock held.
+/// Text is wrapped to the left pane width.
+pub fn locked_println(s: &str) {
+    if is_tool_pane_mode() {
+        push_to_left_bottom(s);
+        return;
+    }
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(left_margin_prefix().as_bytes());
+    let prefixed = prepend_ts_to_lines(s);
+    let _ = stdout.write_all(prefixed.as_bytes());
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
+}
+
+/// Write a string to stdout with margins ensured and the global lock held (no trailing newline).
+/// Text is wrapped to the left pane width.
+pub fn locked_write(s: &str) {
+    if is_tool_pane_mode() {
+        push_to_left_bottom(s);
+        return;
+    }
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(left_margin_prefix().as_bytes());
+    let prefixed = prepend_ts_to_lines(s);
+    let _ = stdout.write_all(prefixed.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// Write raw bytes to stdout with margins ensured and the global lock held.
+/// Does NOT wrap — use for short control sequences, separators, and pre-formatted output.
+fn locked_write_raw(s: &str) {
+    if is_tool_pane_mode() {
+        push_to_left_bottom(s);
+        return;
+    }
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(left_margin_prefix().as_bytes());
+    let _ = stdout.write_all(s.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn locked_write_raw_ts(s: &str) {
+    if is_tool_pane_mode() {
+        push_to_left_bottom(s);
+        return;
+    }
+    let ts = timestamp_prefix();
+    let prefixed = s.replace('\n', &format!("\n{}", ts));
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(left_margin_prefix().as_bytes());
+    let _ = stdout.write_all(ts.as_bytes());
+    let _ = stdout.write_all(prefixed.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// Ensure left/right margins are set before streaming text.
+pub fn ensure_left_margins() {
+    let w = STORED_TERM_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
+    if w >= 20 {
+        let left_width = (w - 1) / 2;
+        locked_print(&format!("\x1b[?69h\x1b[1;{}s", left_width));
+    } else if let Some((_, w)) = Term::stdout().size_checked() {
+        if w >= 20 {
+            let left_width = ((w as usize) - 1) / 2;
+            locked_print(&format!("\x1b[?69h\x1b[1;{}s", left_width));
+        }
+    }
+}
+
+fn left_margin_prefix() -> String {
+    let w = STORED_TERM_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
+    if w >= 20 {
+        let left_width = (w - 1) / 2;
+        return format!("\x1b7\x1b[?69h\x1b[1;{}s\x1b8", left_width);
+    }
+    if let Some((_, w)) = Term::stdout().size_checked() {
+        if w >= 20 {
+            let left_width = ((w as usize) - 1) / 2;
+            return format!("\x1b7\x1b[?69h\x1b[1;{}s\x1b8", left_width);
+        }
+    }
+    let left_width = (80 - 1) / 2;
+    format!("\x1b7\x1b[?69h\x1b[1;{}s\x1b8", left_width)
+}
+
+fn left_pane_width() -> usize {
+    let w = STORED_TERM_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
+    if w >= 20 {
+        return (w - 1) / 2;
+    }
+    if let Some((_, w)) = Term::stdout().size_checked() {
+        if w >= 20 {
+            return ((w as usize) - 1) / 2;
+        }
+    }
+    (80 - 1) / 2
+}
+
+/// Count visible characters in a string, ignoring ANSI escape sequences.
+fn visible_len(s: &str) -> usize {
+    let mut count = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Skip escape sequence: ESC [ ... <final byte>
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                // ESC + single char (e.g. ESC 7, ESC 8)
+                chars.next();
+            }
+        } else if !c.is_control() {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Wrap a single line (which may contain ANSI escapes) to `max_width` visible columns.
+/// Returns a String with newlines inserted at visible boundaries.
+fn wrap_ansi_line(line: &str, max_width: usize) -> String {
+    if max_width == 0 || visible_len(line) <= max_width {
+        return line.to_string();
+    }
+    let mut result = String::new();
+    let mut col = 0usize;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            result.push(c);
+            if chars.peek() == Some(&'[') {
+                result.push(chars.next().unwrap());
+                for ec in chars.by_ref() {
+                    result.push(ec);
+                    if ec.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else if let Some(ec) = chars.next() {
+                result.push(ec);
+            }
+        } else if c.is_control() {
+            result.push(c);
+        } else {
+            if col >= max_width {
+                result.push('\n');
+                col = 0;
+            }
+            result.push(c);
+            col += 1;
+        }
+    }
+    result
+}
+
+/// Wrap multi-line text (with ANSI escapes) so every visible line fits within `max_width`.
+fn timestamp_prefix() -> String {
+    let ts_color = "\x1b[38;2;90;95;110m";
+    let reset = "\x1b[0m";
+    let now = chrono::Local::now();
+    format!("{}{}{}", ts_color, now.format("%H:%M:%S "), reset)
+}
+
+fn wrap_ansi_text(text: &str, max_width: usize) -> String {
+    let mut result = String::new();
+    for line in text.split_inclusive('\n') {
+        let has_nl = line.ends_with('\n');
+        let body = if has_nl {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        let wrapped = wrap_ansi_line(body, max_width);
+        for sub in wrapped.split('\n') {
+            let pad = max_width.saturating_sub(visible_len(sub));
+            result.push_str(sub);
+            if pad > 0 {
+                result.push_str(&" ".repeat(pad));
+            }
+            result.push('\n');
+        }
+        if !has_nl {
+            result.pop();
+        }
+    }
+    result
+}
+
+fn wrap_ansi_text_streaming(text: &str, max_width: usize) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut result = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let has_nl = line.ends_with('\n');
+        let body = if has_nl {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        let wrapped = wrap_ansi_line(body, max_width);
+        let subs: Vec<&str> = wrapped.split('\n').collect();
+        for (j, sub) in subs.iter().enumerate() {
+            let is_last_sub_of_last_line = i == lines.len() - 1 && j == subs.len() - 1 && !has_nl;
+            if is_last_sub_of_last_line {
+                result.push_str(sub);
+            } else {
+                let pad = max_width.saturating_sub(visible_len(sub));
+                result.push_str(sub);
+                if pad > 0 {
+                    result.push_str(&" ".repeat(pad));
+                }
+                result.push('\n');
+            }
+        }
+    }
+    result
+}
+
+pub fn mark_right_pane_dirty() {
+    RIGHT_PANE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn trigger_right_pane_flash() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    RIGHT_PANE_FLASH_START.store(now, std::sync::atomic::Ordering::Relaxed);
+    mark_right_pane_dirty();
+}
+
+fn right_pane_flash_bg() -> Option<String> {
+    let start = RIGHT_PANE_FLASH_START.load(std::sync::atomic::Ordering::Relaxed);
+    if start == 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let elapsed = now.saturating_sub(start);
+    const FLASH_DURATION: u64 = 400;
+    if elapsed >= FLASH_DURATION {
+        RIGHT_PANE_FLASH_START.store(0, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    let intensity = 1.0 - (elapsed as f32 / FLASH_DURATION as f32);
+    let r = (55.0 * intensity) as u8;
+    let g = (57.0 * intensity) as u8;
+    let b = (70.0 * intensity) as u8;
+    Some(format!("\x1b[48;2;{};{};{}m", r, g, b))
+}
+
+static RIGHT_PANE_LINES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+static RIGHT_PANE_PATH: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+static RIGHT_PANE_OP: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+static RIGHT_PANE_SCROLL_OFFSET: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static RIGHT_PANE_TRANSITION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn right_pane_lines() -> &'static std::sync::Mutex<Vec<String>> {
+    RIGHT_PANE_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn right_pane_path() -> &'static std::sync::Mutex<String> {
+    RIGHT_PANE_PATH.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+
+fn right_pane_op() -> &'static std::sync::Mutex<String> {
+    RIGHT_PANE_OP.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+
+pub fn right_pane_scroll_up(lines: usize) {
+    RIGHT_PANE_SCROLL_OFFSET.fetch_add(lines, std::sync::atomic::Ordering::Relaxed);
+    mark_right_pane_dirty();
+}
+
+pub fn right_pane_scroll_down(lines: usize) {
+    let cur = RIGHT_PANE_SCROLL_OFFSET.load(std::sync::atomic::Ordering::Relaxed);
+    let new = cur.saturating_sub(lines);
+    RIGHT_PANE_SCROLL_OFFSET.store(new, std::sync::atomic::Ordering::Relaxed);
+    mark_right_pane_dirty();
+}
+
+pub fn right_pane_content_rows() -> usize {
+    let h = STORED_TERM_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    if h < 8 {
+        if let Some((rh, _)) = Term::stdout().size_checked() {
+            return (rh as usize).saturating_sub(1).max(1);
+        }
+        return 20;
+    }
+    h.saturating_sub(1).max(1)
+}
+
+pub fn right_pane_scroll_reset() {
+    RIGHT_PANE_SCROLL_OFFSET.store(0, std::sync::atomic::Ordering::Relaxed);
+    mark_right_pane_dirty();
+}
+
+fn right_pane_scroll_offset() -> usize {
+    RIGHT_PANE_SCROLL_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone)]
+struct PaneLine {
+    text: String,
+    kind: LineKind,
+    line_num: usize,
+}
+
+struct PaneSlot {
+    agent_id: String,
+    path: String,
+    op: String,
+    lines: Vec<PaneLine>,
+}
+
+static PANE_SLOTS: std::sync::OnceLock<std::sync::Mutex<Vec<PaneSlot>>> =
+    std::sync::OnceLock::new();
+
+fn pane_slots() -> &'static std::sync::Mutex<Vec<PaneSlot>> {
+    PANE_SLOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+pub fn set_right_pane_path(path: &str) {
+    set_right_pane_path_op(path, "");
+}
+
+pub fn set_right_pane_path_op(path: &str, op: &str) {
+    let mut current = right_pane_path().lock().unwrap();
+    if *current != path {
+        current.clear();
+        *current = path.to_string();
+        right_pane_lines().lock().unwrap().clear();
+    }
+    *right_pane_op().lock().unwrap() = op.to_string();
+}
+
+pub fn push_right_pane_line(line: &str) {
+    right_pane_lines().lock().unwrap().push(line.to_string());
+}
+
+pub fn push_right_pane_content(content: &str) {
+    let mut lines = right_pane_lines().lock().unwrap();
+    for line in content.lines() {
+        lines.push(line.to_string());
+    }
+}
+
+pub fn clear_right_pane() {
+    right_pane_lines().lock().unwrap().clear();
+    *right_pane_path().lock().unwrap() = String::new();
+    pane_slots().lock().unwrap().clear();
+    mark_right_pane_dirty();
+}
+
+pub fn set_agent_pane_path(agent_id: &str, path: &str) {
+    set_agent_pane_path_op(agent_id, path, "");
+}
+
+pub fn set_agent_pane_path_op(agent_id: &str, path: &str, op: &str) {
+    let mut slots = pane_slots().lock().unwrap();
+    for slot in slots.iter_mut() {
+        if slot.agent_id == agent_id {
+            if slot.path != path {
+                slot.path = path.to_string();
+                slot.lines.clear();
+                mark_right_pane_dirty();
+            }
+            slot.op = op.to_string();
+            return;
+        }
+    }
+    slots.push(PaneSlot {
+        agent_id: agent_id.to_string(),
+        path: path.to_string(),
+        op: op.to_string(),
+        lines: Vec::new(),
+    });
+    mark_right_pane_dirty();
+}
+
+pub fn push_agent_pane_content(agent_id: &str, content: &str) {
+    push_agent_pane_content_kind(agent_id, content, LineKind::Context);
+}
+
+pub fn push_agent_pane_content_added(agent_id: &str, content: &str) {
+    push_agent_pane_content_kind(agent_id, content, LineKind::Added);
+}
+
+pub fn push_agent_pane_content_removed(agent_id: &str, content: &str) {
+    push_agent_pane_content_kind(agent_id, content, LineKind::Removed);
+}
+
+fn push_agent_pane_content_kind(agent_id: &str, content: &str, kind: LineKind) {
+    let mut slots = pane_slots().lock().unwrap();
+    for slot in slots.iter_mut() {
+        if slot.agent_id == agent_id {
+            let start_num = slot.lines.last().map(|l| l.line_num).unwrap_or(0) + 1;
+            for (i, line) in content.lines().enumerate() {
+                slot.lines.push(PaneLine {
+                    text: line.to_string(),
+                    kind,
+                    line_num: start_num + i,
+                });
+            }
+            trigger_right_pane_flash();
+            right_pane_scroll_reset();
+            return;
+        }
+    }
+    let mut slot = PaneSlot {
+        agent_id: agent_id.to_string(),
+        path: String::new(),
+        op: String::new(),
+        lines: Vec::new(),
+    };
+    for (i, line) in content.lines().enumerate() {
+        slot.lines.push(PaneLine {
+            text: line.to_string(),
+            kind,
+            line_num: i + 1,
+        });
+    }
+    slots.push(slot);
+    trigger_right_pane_flash();
+    right_pane_scroll_reset();
+}
+
+pub fn push_agent_pane_line(agent_id: &str, line: &str) {
+    let mut slots = pane_slots().lock().unwrap();
+    for slot in slots.iter_mut() {
+        if slot.agent_id == agent_id {
+            let num = slot.lines.last().map(|l| l.line_num).unwrap_or(0) + 1;
+            slot.lines.push(PaneLine {
+                text: line.to_string(),
+                kind: LineKind::Context,
+                line_num: num,
+            });
+            trigger_right_pane_flash();
+            right_pane_scroll_reset();
+            return;
+        }
+    }
+    slots.push(PaneSlot {
+        agent_id: agent_id.to_string(),
+        path: String::new(),
+        op: String::new(),
+        lines: vec![PaneLine {
+            text: line.to_string(),
+            kind: LineKind::Context,
+            line_num: 1,
+        }],
+    });
+    right_pane_scroll_reset();
+}
 
 static MODEL_INFO: std::sync::OnceLock<std::sync::Mutex<(String, String, usize)>> =
     std::sync::OnceLock::new();
@@ -1621,6 +2485,7 @@ fn print_markdown_custom(content: &str) {
     let mut in_code_block = false;
     let mut code_lang = String::new();
     let mut code_lines: Vec<String> = Vec::new();
+    let mut buf = String::new();
     for line in content.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
@@ -1636,13 +2501,13 @@ fn print_markdown_custom(content: &str) {
                 let is_c = is_c_family_lang(&code_lang);
                 for cl in &code_lines {
                     if is_c {
-                        println!("  {}", color_c_line(cl));
+                        buf.push_str(&format!("  {}\n", color_c_line(cl)));
                     } else {
-                        println!("  {}{}{}", default_code_color, cl, reset);
+                        buf.push_str(&format!("  {}{}{}\n", default_code_color, cl, reset));
                     }
                 }
             }
-            println!("{}", color_markdown_line(line));
+            buf.push_str(&format!("{}\n", color_markdown_line(line)));
             continue;
         }
         if in_code_block {
@@ -1651,27 +2516,37 @@ fn print_markdown_custom(content: &str) {
         }
         if let Some((num, rest)) = parse_numbered_list_item(line) {
             let num_color = "\x1b[38;2;84;129;153m";
-            println!(
-                "{}{}{}{}",
+            buf.push_str(&format!(
+                "{}{}{}{}\n",
                 num_color,
                 num,
                 reset,
                 color_markdown_inline(rest)
-            );
+            ));
         } else {
-            println!("{}", color_markdown_line(line));
+            buf.push_str(&format!("{}\n", color_markdown_line(line)));
         }
     }
     if in_code_block {
         let is_c = is_c_family_lang(&code_lang);
         for cl in &code_lines {
             if is_c {
-                println!("  {}", color_c_line(cl));
+                buf.push_str(&format!("  {}\n", color_c_line(cl)));
             } else {
-                println!("  {}{}{}", default_code_color, cl, reset);
+                buf.push_str(&format!("  {}{}{}\n", default_code_color, cl, reset));
             }
         }
     }
+    let w = left_pane_width();
+    if is_tool_pane_mode() {
+        push_to_left_bottom(&buf);
+        return;
+    }
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let _ = std::io::stdout().write_all(left_margin_prefix().as_bytes());
+    let wrapped = wrap_ansi_text(&buf, w);
+    let _ = std::io::stdout().write_all(wrapped.as_bytes());
+    let _ = std::io::stdout().flush();
 }
 
 /// Renders markdown content using bat (no table processing)
@@ -1873,9 +2748,9 @@ fn print_table(table_lines: &[&str], theme: Theme) {
     let table_str = table.to_string();
     for line in table_str.lines() {
         if line.trim().starts_with('|') {
-            println!("{}", color_quotes(&color_paths(&color_urls(line))));
+            locked_println(&color_quotes(&color_paths(&color_urls(line))));
         } else {
-            println!("{}", color_quotes(&color_paths(&color_urls(line))));
+            locked_println(&color_quotes(&color_paths(&color_urls(line))));
         }
     }
 }
@@ -1884,8 +2759,12 @@ const INDENT: &str = "  ";
 
 fn print_value_with_prefix(prefix: &String, value: &Value, debug: bool, key: &str) {
     let prefix_width = measure_text_width(prefix.as_str());
-    print!("{}", prefix);
-    print_value(value, debug, prefix_width, key)
+    let mut buf = String::new();
+    buf.push_str(prefix);
+    let formatted = format_value(value, debug, prefix_width, key);
+    buf.push_str(&formatted);
+    buf.push('\n');
+    locked_write(&buf);
 }
 
 fn color_shell_command(cmd: &str) -> String {
@@ -1927,12 +2806,12 @@ fn color_shell_command(cmd: &str) -> String {
     result
 }
 
-fn print_value(value: &Value, debug: bool, reserve_width: usize, key: &str) {
+fn format_value(value: &Value, debug: bool, reserve_width: usize, key: &str) -> String {
     let max_width = Term::stdout()
         .size_checked()
         .map(|(_h, w)| (w as usize).saturating_sub(reserve_width));
     let show_full = get_show_full_tool_output();
-    let formatted = match value {
+    match value {
         Value::String(s) => {
             let display = match (max_width, debug || show_full) {
                 (Some(w), false) if s.len() > w => safe_truncate(s, w),
@@ -1954,11 +2833,18 @@ fn print_value(value: &Value, debug: bool, reserve_width: usize, key: &str) {
         Value::Bool(b) => style(b.to_string()).yellow().to_string(),
         Value::Null => style("null".to_string()).dim().to_string(),
         _ => unreachable!(),
-    };
-    println!("{}", formatted);
+    }
 }
 
 fn print_params(value: &Option<JsonObject>, depth: usize, debug: bool) {
+    let mut buf = String::new();
+    print_params_into(value, depth, debug, &mut buf);
+    if !buf.is_empty() {
+        locked_write(&buf);
+    }
+}
+
+fn print_params_into(value: &Option<JsonObject>, depth: usize, debug: bool, buf: &mut String) {
     if let Some(json_object) = value {
         let entries: Vec<(&String, &Value)> = json_object.iter().collect();
         let last_idx = entries.len().saturating_sub(1);
@@ -1975,8 +2861,8 @@ fn print_params(value: &Option<JsonObject>, depth: usize, debug: bool) {
             };
             match val {
                 Value::Object(obj) => {
-                    println!("{}{}:", prefix, style(key).dim());
-                    print_params(&Some(obj.clone()), depth + 1, debug);
+                    buf.push_str(&format!("{}{}:\n", prefix, style(key).dim()));
+                    print_params_into(&Some(obj.clone()), depth + 1, debug, buf);
                 }
                 Value::Array(arr) => {
                     let all_simple = arr.iter().all(|item| {
@@ -1998,31 +2884,32 @@ fn print_params(value: &Option<JsonObject>, depth: usize, debug: bool) {
                             })
                             .collect();
                         let joined_values = values.join(", ");
-                        print_value_with_prefix(
-                            &format!("{}{}: ", prefix, style(key).dim()),
-                            &Value::String(joined_values),
-                            debug,
-                            key,
-                        );
+                        let pfx = format!("{}{}: ", prefix, style(key).dim());
+                        let pfx_width = measure_text_width(pfx.as_str());
+                        let formatted =
+                            format_value(&Value::String(joined_values), debug, pfx_width, key);
+                        buf.push_str(&pfx);
+                        buf.push_str(&formatted);
+                        buf.push('\n');
                     } else {
-                        println!("{}{}:", prefix, style(key).dim());
+                        buf.push_str(&format!("{}{}:\n", prefix, style(key).dim()));
                         for item in arr.iter() {
                             if let Value::Object(obj) = item {
-                                println!("{}{}- ", prefix, INDENT);
-                                print_params(&Some(obj.clone()), depth + 2, debug);
+                                buf.push_str(&format!("{}{}- \n", prefix, INDENT));
+                                print_params_into(&Some(obj.clone()), depth + 2, debug, buf);
                             } else {
-                                println!("{}{}- {}", prefix, INDENT, item);
+                                buf.push_str(&format!("{}{}- {}\n", prefix, INDENT, item));
                             }
                         }
                     }
                 }
                 _ => {
-                    print_value_with_prefix(
-                        &format!("{}{}: ", prefix, style(key).dim()),
-                        val,
-                        debug,
-                        key,
-                    );
+                    let pfx = format!("{}{}: ", prefix, style(key).dim());
+                    let pfx_width = measure_text_width(pfx.as_str());
+                    let formatted = format_value(val, debug, pfx_width, key);
+                    buf.push_str(&pfx);
+                    buf.push_str(&formatted);
+                    buf.push('\n');
                 }
             }
         }
@@ -2288,6 +3175,7 @@ fn print_markdown_indented(content: &str, _theme: Theme) {
     let mut in_code_block = false;
     let mut code_lang = String::new();
     let mut code_lines: Vec<String> = Vec::new();
+    let mut buf = String::new();
     for line in content.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
@@ -2303,13 +3191,13 @@ fn print_markdown_indented(content: &str, _theme: Theme) {
                 let is_c = is_c_family_lang(&code_lang);
                 for cl in &code_lines {
                     if is_c {
-                        println!("  {}", color_c_line(cl));
+                        buf.push_str(&format!("  {}\n", color_c_line(cl)));
                     } else {
-                        println!("  {}{}{}", default_code_color, cl, reset);
+                        buf.push_str(&format!("  {}{}{}\n", default_code_color, cl, reset));
                     }
                 }
             }
-            println!("  {}", color_markdown_line(line));
+            buf.push_str(&format!("  {}\n", color_markdown_line(line)));
             continue;
         }
         if in_code_block {
@@ -2317,27 +3205,37 @@ fn print_markdown_indented(content: &str, _theme: Theme) {
             continue;
         }
         if let Some((num, rest)) = parse_numbered_list_item(line) {
-            println!(
-                "  {}{}{}{}",
+            buf.push_str(&format!(
+                "  {}{}{}{}\n",
                 num_color,
                 num,
                 reset,
                 color_markdown_inline(rest)
-            );
+            ));
         } else {
-            println!("  {}", color_markdown_line(line));
+            buf.push_str(&format!("  {}\n", color_markdown_line(line)));
         }
     }
     if in_code_block {
         let is_c = is_c_family_lang(&code_lang);
         for cl in &code_lines {
             if is_c {
-                println!("  {}", color_c_line(cl));
+                buf.push_str(&format!("  {}\n", color_c_line(cl)));
             } else {
-                println!("  {}{}{}", default_code_color, cl, reset);
+                buf.push_str(&format!("  {}{}{}\n", default_code_color, cl, reset));
             }
         }
     }
+    let w = left_pane_width();
+    if is_tool_pane_mode() {
+        push_to_left_bottom(&buf);
+        return;
+    }
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let _ = std::io::stdout().write_all(left_margin_prefix().as_bytes());
+    let wrapped = wrap_ansi_text(&buf, w);
+    let _ = std::io::stdout().write_all(wrapped.as_bytes());
+    let _ = std::io::stdout().flush();
 }
 
 thread_local! {
@@ -2352,11 +3250,8 @@ fn print_streaming_indented(content: &str) {
     let orange_bg = "\x1b[48;2;50;35;20m";
     let code_color = "\x1b[38;2;180;200;140m";
     let dim_color = "\x1b[38;2;120;125;140m";
-    let term_width = Term::stdout()
-        .size_checked()
-        .map(|(_h, w)| w as usize)
-        .unwrap_or(80)
-        .saturating_sub(1);
+    let ts_color = "\x1b[38;2;90;95;110m";
+    let left_width = left_pane_width();
     STREAMING_AT_LINE_START.with(|at_start| {
         STREAMING_IN_CODE_BLOCK.with(|in_code| {
             STREAMING_CODE_LANG.with(|code_lang_cell| {
@@ -2382,6 +3277,12 @@ fn print_streaming_indented(content: &str) {
                             *code_lang_cell.borrow_mut() = lang;
                         }
                         in_code_block = !in_code_block;
+                        if start {
+                            let now = chrono::Local::now();
+                            result.push_str(ts_color);
+                            result.push_str(&now.format("%H:%M:%S ").to_string());
+                            result.push_str(reset);
+                        }
                         result.push_str("  ");
                         result.push_str(dim_color);
                         result.push_str(body);
@@ -2393,6 +3294,12 @@ fn print_streaming_indented(content: &str) {
 
                     if in_code_block {
                         let lang = code_lang_cell.borrow().clone();
+                        if start {
+                            let now = chrono::Local::now();
+                            result.push_str(ts_color);
+                            result.push_str(&now.format("%H:%M:%S ").to_string());
+                            result.push_str(reset);
+                        }
                         result.push_str("  ");
                         if is_c_family_lang(&lang) {
                             result.push_str(&color_c_line(body));
@@ -2414,7 +3321,13 @@ fn print_streaming_indented(content: &str) {
 
                     if is_question {
                         let visible_len = 2 + body.chars().count();
-                        let pad = term_width.saturating_sub(visible_len);
+                        let pad = left_width.saturating_sub(visible_len);
+                        if start {
+                            let now = chrono::Local::now();
+                            result.push_str(ts_color);
+                            result.push_str(&now.format("%H:%M:%S ").to_string());
+                            result.push_str(reset);
+                        }
                         result.push_str(orange_bg);
                         result.push_str("  ");
                         result.push_str(&color_quotes(&color_paths(&color_urls(body))));
@@ -2422,6 +3335,10 @@ fn print_streaming_indented(content: &str) {
                         result.push_str(reset);
                         result.push_str(nl);
                     } else if start {
+                        let now = chrono::Local::now();
+                        result.push_str(ts_color);
+                        result.push_str(&now.format("%H:%M:%S ").to_string());
+                        result.push_str(reset);
                         if let Some((num, rest)) = parse_numbered_list_item(body) {
                             result.push_str("  ");
                             result.push_str(num_color);
@@ -2442,11 +3359,16 @@ fn print_streaming_indented(content: &str) {
                 }
                 at_start.set(start);
                 in_code.set(in_code_block);
-                print!("{}", result);
+                {
+                    let _guard = STDOUT_LOCK.lock().unwrap();
+                    let _ = std::io::stdout().write_all(left_margin_prefix().as_bytes());
+                    let wrapped = wrap_ansi_text_streaming(&result, left_pane_width());
+                    let _ = std::io::stdout().write_all(wrapped.as_bytes());
+                    let _ = std::io::stdout().flush();
+                }
             })
         })
     });
-    let _ = std::io::stdout().flush();
 }
 
 fn color_markdown_line(line: &str) -> String {
@@ -3290,7 +4212,7 @@ pub fn render_todo_list(todos: &[(String, String)]) {
     let bar = "\x1b[38;2;90;95;105m│\x1b[0m";
     let corner = "\x1b[38;2;90;95;105m└\x1b[0m";
 
-    println!("\n{} todo", "\x1b[38;2;95;175;120m⏺\x1b[0m");
+    locked_println(&format!("\n{} todo", "\x1b[38;2;95;175;120m⏺\x1b[0m"));
     for (i, (status, text)) in todos.iter().enumerate() {
         let is_last = i == todos.len() - 1;
         let prefix = if is_last { corner } else { bar };
@@ -3299,17 +4221,13 @@ pub fn render_todo_list(todos: &[(String, String)]) {
             "in_progress" => ("◐", yellow),
             _ => ("○", grey),
         };
-        println!("{} {}{}{} {}", prefix, color, glyph, reset, text);
+        locked_println(&format!("{} {}{}{} {}", prefix, color, glyph, reset, text));
     }
-    println!();
+    locked_write("\n");
 }
 
 pub fn render_diff(removed: &[&str], added: &[&str], file_path: &str) {
-    let term_width = console::Term::stdout()
-        .size_checked()
-        .map(|(w, _)| w as usize)
-        .unwrap_or(80)
-        .saturating_sub(1);
+    let term_width = left_pane_width();
 
     let removed_bg = "\x1b[48;2;45;20;24m";
     let added_bg = "\x1b[48;2;18;38;28m";
@@ -3317,35 +4235,37 @@ pub fn render_diff(removed: &[&str], added: &[&str], file_path: &str) {
     let added_fg = "\x1b[38;2;100;120;105m";
     let reset = "\x1b[0m";
 
-    println!("\n  {} {}", style("diff").dim(), file_path);
+    locked_println(&format!("\n  {} {}", style("diff").dim(), file_path));
 
+    let mut buf = String::new();
     for line in removed {
         let visible_len = 3 + line.chars().count();
         let pad = term_width.saturating_sub(visible_len);
-        print!(
-            "{}{} -{}{}\n",
+        buf.push_str(&format!(
+            "{}{} -{}{}\n{}",
             removed_bg,
             removed_fg,
             line,
-            " ".repeat(pad)
-        );
-        print!("{}", reset);
+            " ".repeat(pad),
+            reset
+        ));
     }
     for line in added {
         let visible_len = 3 + line.chars().count();
         let pad = term_width.saturating_sub(visible_len);
-        print!("{}{} +{}{}\n", added_bg, added_fg, line, " ".repeat(pad));
-        print!("{}", reset);
+        buf.push_str(&format!(
+            "{}{} +{}{}\n{}",
+            added_bg,
+            added_fg,
+            line,
+            " ".repeat(pad),
+            reset
+        ));
     }
+    locked_write_raw_ts(&buf);
 }
 
-const GOOSE_BANNER: &str = "\x1b[38;2;128;128;128m                                   \x1b[38;2;127;122;120m,\x1b[38;2;126;109;103m╥\x1b[38;2;126;107;101m╥\x1b[38;2;114;103;99m╥\x1b[38;2;96;96;96m▄\x1b[38;2;95;95;95m▄\x1b[38;2;95;95;95m▄\x1b[38;2;101;98;96m▄\x1b[38;2;121;106;101m╥\x1b[38;2;127;119;117m.\x1b[0m\n\x1b[38;2;128;128;128m                                \x1b[38;2;121;113;111m╔\x1b[38;2;121;86;75mΦ\x1b[38;2;83;65;59m▓\x1b[38;2;73;65;63m▓\x1b[38;2;117;92;84mM\x1b[38;2;123;96;87m╨\x1b[38;2;106;89;84m▀\x1b[38;2;79;79;78m▀\x1b[38;2;78;78;78m▀\x1b[38;2;78;78;78m▀\x1b[38;2;86;81;80m▀\x1b[38;2;115;92;85m╩\x1b[38;2;83;71;68m▓\x1b[38;2;55;54;52m█\x1b[38;2;62;59;53m█\x1b[38;2;101;100;98m▄\x1b[0m\n\x1b[38;2;128;128;128m                             \x1b[38;2;127;125;124m.\x1b[38;2;126;109;103m╔\x1b[38;2;103;81;58m▓\x1b[38;2;94;71;30m█\x1b[38;2;143;117;76mÑ\x1b[38;2;131;120;102m`\x1b[38;2;106;106;106m╔\x1b[38;2;91;91;91m▄\x1b[38;2;112;112;112mm   \x1b[38;2;106;106;106m╔\x1b[38;2;94;94;94m▄ \x1b[38;2;136;124;100m,\x1b[38;2;163;129;65m╫\x1b[38;2;196;137;23m╫\x1b[38;2;121;85;17m█\x1b[38;2;83;69;44m█\x1b[38;2;93;92;91m▄\x1b[0m\n\x1b[38;2;128;128;128m                             \x1b[38;2;118;115;114m▐\x1b[38;2;58;40;34m█\x1b[38;2;129;83;14m█\x1b[38;2;226;155;20m╫\x1b[38;2;227;156;21m╫\x1b[38;2;209;150;39m╫\x1b[38;2;145;108;38m▓\x1b[38;2;42;31;9m█\x1b[38;2;138;103;36m█\x1b[38;2;195;146;53m╗\x1b[38;2;195;146;53m╗╗\x1b[38;2;110;81;28m█\x1b[38;2;52;38;11m█\x1b[38;2;171;127;45m▌\x1b[38;2;214;152;34m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫╫\x1b[38;2;148;101;13m█\x1b[38;2;35;28;15m█\x1b[38;2;96;94;92m▄\x1b[0m\n\x1b[38;2;128;128;128m                             \x1b[38;2;113;113;113m▐\x1b[38;2;28;28;28m█\x1b[38;2;110;75;10m█\x1b[38;2;226;155;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;224;154;20m╫\x1b[38;2;217;148;19m╫\x1b[38;2;224;153;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫╫\x1b[38;2;222;152;19m╫\x1b[38;2;217;149;19m╫\x1b[38;2;226;155;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫╫╫\x1b[38;2;223;153;20m╫\x1b[38;2;192;132;18m╣\x1b[38;2;53;38;10m█\x1b[38;2;65;65;65m▌\x1b[0m\n\x1b[38;2;128;128;128m                              \x1b[38;2;101;101;101m╙\x1b[38;2;84;75;58m█\x1b[38;2;98;71;19m█\x1b[38;2;186;128;18m▓\x1b[38;2;204;140;18m▓\x1b[38;2;204;140;18m▓▓▓▓\x1b[38;2;206;140;18m▓\x1b[38;2;214;144;20m╫\x1b[38;2;222;150;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫╫╫╫╫\x1b[38;2;202;139;18m╣\x1b[38;2;50;34;4m█\x1b[38;2;61;61;61m▌\x1b[0m\n\x1b[38;2;128;128;128m                                \x1b[38;2;111;111;110m╙\x1b[38;2;70;68;64m▀\x1b[38;2;61;59;54m▀\x1b[38;2;46;44;39m█\x1b[38;2;18;14;6m█\x1b[38;2;72;50;6m█\x1b[38;2;103;70;9m█\x1b[38;2;110;73;11m█\x1b[38;2;154;91;19m█\x1b[38;2;152;94;17m▓\x1b[38;2;152;104;13m▓\x1b[38;2;214;147;19m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫╫╫\x1b[38;2;192;131;17m▓\x1b[38;2;127;89;17m█\x1b[38;2;71;61;44m█\x1b[38;2;89;89;89m▀\x1b[0m\n\x1b[38;2;128;128;128m                                   \x1b[38;2;120;120;120m`\x1b[38;2;99;98;96m╚\x1b[38;2;66;55;35m█\x1b[38;2;117;80;10m█\x1b[38;2;222;152;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;204;140;18m╫\x1b[38;2;188;129;17m▀\x1b[38;2;221;151;19m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫╫╫\x1b[38;2;141;97;12m█\x1b[38;2;22;20;15m█\x1b[38;2;99;99;99mH\x1b[0m\n\x1b[38;2;128;128;128m                                     \x1b[38;2;82;82;82m▀\x1b[38;2;83;69;41m█\x1b[38;2;131;90;13m█\x1b[38;2;204;140;19m▓\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫╫\x1b[38;2;221;152;19m╫\x1b[38;2;155;106;14m▓\x1b[38;2;98;74;29m█\x1b[38;2;70;68;66m▀\x1b[38;2;113;113;113m`\x1b[0m\n\x1b[38;2;128;128;128m                                      \x1b[38;2;79;79;79m╫\x1b[38;2;20;19;16m█\x1b[38;2;111;101;83mÑ\x1b[38;2;175;140;73m╨\x1b[38;2;213;151;35m╫\x1b[38;2;225;155;23m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;214;147;19m╫\x1b[38;2;73;50;6m█\x1b[38;2;49;49;49m█\x1b[0m\n\x1b[38;2;128;128;128m                         \x1b[38;2;124;114;111m╔\x1b[38;2;120;89;78m▄\x1b[38;2;82;70;66m▄\x1b[38;2;63;63;62m█\x1b[38;2;64;63;61m█\x1b[38;2;63;62;61m█\x1b[38;2;92;92;91m▄  \x1b[38;2;125;103;95m╦\x1b[38;2;108;80;69m▄\x1b[38;2;68;63;62m█\x1b[38;2;64;63;60m█\x1b[38;2;41;40;38m█\x1b[38;2;24;19;10m█\x1b[38;2;140;110;54m▌\x1b[38;2;154;133;94m╦\x1b[38;2;146;131;102m]\x1b[38;2;214;152;34m╫\x1b[38;2;228;156;20m╫\x1b[38;2;211;140;20m╫\x1b[38;2;163;97;20m▓\x1b[38;2;57;34;7m█\x1b[38;2;27;26;24m█\x1b[38;2;61;61;61m▄\x1b[38;2;63;63;63m█\x1b[38;2;93;93;93m▄\x1b[0m\n\x1b[38;2;128;128;128m                     \x1b[38;2;127;119;117m╓\x1b[38;2;125;104;97m╔\x1b[38;2;121;80;66m╫\x1b[38;2;77;57;51m█\x1b[38;2;59;56;55m█\x1b[38;2;91;83;80m▄\x1b[38;2;86;82;81m▄\x1b[38;2;116;98;65m╫\x1b[38;2;164;117;39m▀\x1b[38;2;119;60;25m█\x1b[38;2;75;35;22m█\x1b[38;2;48;32;22m█\x1b[38;2;67;50;22m█\x1b[38;2;152;104;21m█\x1b[38;2;183;118;27m▓\x1b[38;2;116;67;39m█\x1b[38;2;134;87;22m█\x1b[38;2;140;87;16m█\x1b[38;2;139;76;20m█\x1b[38;2;206;136;20m▓\x1b[38;2;221;154;27m╫\x1b[38;2;217;153;31m╬\x1b[38;2;225;155;22m╫\x1b[38;2;214;142;21m╫\x1b[38;2;159;100;17m█\x1b[38;2;63;32;10m█\x1b[38;2;131;81;15m█\x1b[38;2;148;104;44m▓\x1b[38;2;111;94;83m▄\x1b[38;2;124;109;85m╫\x1b[38;2;89;81;65m╫\x1b[38;2;59;51;47m█\x1b[38;2;111;72;59m▓\x1b[38;2;124;96;86mÑ\x1b[38;2;126;115;111m,\x1b[0m\n\x1b[38;2;128;128;128m                     \x1b[38;2;90;76;71m▓\x1b[38;2;67;43;35m█\x1b[38;2;109;104;103mH\x1b[38;2;80;80;80m▄\x1b[38;2;38;38;38m█\x1b[38;2;13;13;13m█\x1b[38;2;51;51;51m█\x1b[38;2;114;98;69m▀\x1b[38;2;171;127;59m╬\x1b[38;2;133;68;33m█\x1b[38;2;122;50;24m█\x1b[38;2;132;68;34m█\x1b[38;2;161;125;73mM\x1b[38;2;164;135;78m╨\x1b[38;2;132;110;69m╫\x1b[38;2;62;57;51m█\x1b[38;2;64;36;26m█\x1b[38;2;130;77;16m█\x1b[38;2;223;152;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫╫\x1b[38;2;224;153;20m╫\x1b[38;2;125;77;14m█\x1b[38;2;70;40;30m█\x1b[38;2;116;84;73m▀\x1b[38;2;121;64;45m█\x1b[38;2;120;50;26m█\x1b[38;2;125;53;24m█\x1b[38;2;155;83;23m█\x1b[38;2;144;86;43m▓\x1b[38;2;122;87;75m▄ \x1b[38;2;123;105;98m╨\x1b[38;2;121;89;78m╣\x1b[38;2;120;83;71m▄\x1b[38;2;125;112;108mm\x1b[0m\n\x1b[38;2;128;128;128m                   \x1b[38;2;115;115;115m▐\x1b[38;2;38;38;38m█\x1b[38;2;60;60;60m█\x1b[38;2;92;92;92m╟\x1b[38;2;27;27;27m█\x1b[38;2;24;24;24m█\x1b[38;2;55;55;55m█\x1b[38;2;106;104;104mÜ\x1b[38;2;119;106;102m╥\x1b[38;2;126;87;69m╫\x1b[38;2;130;59;26m█\x1b[38;2;122;50;24m█\x1b[38;2;153;90;35m▓\x1b[38;2;177;133;62mM \x1b[38;2;59;59;59m▓\x1b[38;2;9;9;9m█\x1b[38;2;8;4;2m█\x1b[38;2;82;33;16m█\x1b[38;2;150;78;23m█\x1b[38;2;200;128;21m▓\x1b[38;2;222;150;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;223;151;20m╫\x1b[38;2;199;129;20m▓\x1b[38;2;84;54;9m█\x1b[38;2;35;35;35m█ \x1b[38;2;124;119;117m`\x1b[38;2;133;101;79m╟\x1b[38;2;145;75;26m█\x1b[38;2;126;54;24m█\x1b[38;2;120;48;24m█\x1b[38;2;120;49;26m█\x1b[38;2;121;57;34m█\x1b[38;2;138;100;70mÑ\x1b[38;2;113;97;70m╫\x1b[38;2;31;23;18m█\x1b[38;2;91;88;87mÑ\x1b[0m\n\x1b[38;2;128;128;128m                   \x1b[38;2;114;114;114m▐\x1b[38;2;34;34;34m█\x1b[38;2;60;60;60m█\x1b[38;2;109;108;108m╙\x1b[38;2;86;82;81m▀\x1b[38;2;105;101;100m░\x1b[38;2;141;125;101m╔\x1b[38;2;176;132;60m╬\x1b[38;2;145;81;35m█\x1b[38;2;148;76;23m█\x1b[38;2;175;103;22m█\x1b[38;2;139;67;23m█\x1b[38;2;154;95;40m▓\x1b[38;2;174;135;69m╦ \x1b[38;2;101;99;96m╨\x1b[38;2;59;59;59m█\x1b[38;2;16;14;13m█\x1b[38;2;36;16;9m█\x1b[38;2;74;30;15m█\x1b[38;2;115;49;22m█\x1b[38;2;143;75;22m█\x1b[38;2;152;84;21m▓\x1b[38;2;133;73;20m█\x1b[38;2;65;34;18m█\x1b[38;2;67;56;53m█\x1b[38;2;92;92;92m╩  \x1b[38;2;165;135;81m]\x1b[38;2;208;138;24m╫\x1b[38;2;142;70;23m█\x1b[38;2;120;48;24m█\x1b[38;2;120;48;24m█\x1b[38;2;121;49;24m█\x1b[38;2;142;70;23m█\x1b[38;2;116;63;17m█\x1b[38;2;26;17;10m█\x1b[38;2;84;82;82m▌\x1b[0m\n\x1b[38;2;128;128;128m                    \x1b[38;2;120;120;120m`\x1b[38;2;66;66;66m█\x1b[38;2;31;18;14m█\x1b[38;2;104;47;28m█\x1b[38;2;120;54;32m█\x1b[38;2;132;64;29m█\x1b[38;2;160;89;23m█\x1b[38;2;178;106;22m▓\x1b[38;2;177;105;22m▓\x1b[38;2;166;94;22m█\x1b[38;2;181;109;22m▓\x1b[38;2;174;102;22m█\x1b[38;2;167;96;24m█\x1b[38;2;181;115;30m▓\x1b[38;2;149;108;66m▄\x1b[38;2;130;107;90mg\x1b[38;2;143;119;81m░\x1b[38;2;123;86;63m▀\x1b[38;2;88;59;49m█\x1b[38;2;50;44;41m█\x1b[38;2;48;43;41m█\x1b[38;2;48;43;41m█\x1b[38;2;61;56;55m█\x1b[38;2;105;105;104mÜ\x1b[38;2;120;120;120m`\x1b[38;2;133;127;115m,\x1b[38;2;156;132;90m╔\x1b[38;2;177;124;49m╬\x1b[38;2;177;108;27m▓\x1b[38;2;158;89;26m█\x1b[38;2;130;76;48m▀\x1b[38;2;121;72;56m▀\x1b[38;2;121;67;50m█\x1b[38;2;120;51;29m█\x1b[38;2;120;48;24m█\x1b[38;2;118;47;24m█\x1b[38;2;108;45;24m█\x1b[38;2;69;47;40m█\x1b[38;2;63;63;63m█\x1b[38;2;91;91;91m▄\x1b[0m\n\x1b[38;2;128;128;128m                  \x1b[38;2;124;124;124m,\x1b[38;2;109;109;109m╔\x1b[38;2;56;56;56m▓\x1b[38;2;60;36;28m█\x1b[38;2;90;36;18m█\x1b[38;2;115;46;23m█\x1b[38;2;120;48;24m█\x1b[38;2;129;57;24m█\x1b[38;2;152;80;23m█\x1b[38;2;176;104;22m█\x1b[38;2;177;105;22m▓\x1b[38;2;165;93;22m▓\x1b[38;2;181;109;22m▓\x1b[38;2;175;103;22m█\x1b[38;2;166;94;22m▓\x1b[38;2;182;110;22m▓\x1b[38;2;148;76;23m█\x1b[38;2;129;57;24m█\x1b[38;2;148;77;25m█\x1b[38;2;131;74;44m█\x1b[38;2;147;96;53m▄\x1b[38;2;180;134;59m╗\x1b[38;2;145;129;102m.   \x1b[38;2;124;120;119m,\x1b[38;2;132;107;90m╟\x1b[38;2;148;81;30m█\x1b[38;2;130;58;24m█\x1b[38;2;133;78;47m▌\x1b[38;2;151;124;87m░  \x1b[38;2;125;120;117m`\x1b[38;2;130;105;90m╙\x1b[38;2;125;71;50m▓\x1b[38;2;120;48;24m█\x1b[38;2;120;52;30m█\x1b[38;2;123;95;86mN\x1b[38;2;80;77;76m╫\x1b[38;2;26;26;26m█\x1b[38;2;94;94;94m▄\x1b[38;2;117;117;117m,\x1b[38;2;119;119;119m,\x1b[0m\n\x1b[38;2;128;128;128m           \x1b[38;2;127;122;120m,\x1b[38;2;124;102;94m╗\x1b[38;2;99;88;84m▄\x1b[38;2;80;80;80m▄\x1b[38;2;80;80;80m▄▄\x1b[38;2;84;74;55m▓\x1b[38;2;80;58;14m█\x1b[38;2;20;14;3m█\x1b[38;2;58;23;12m█\x1b[38;2;119;48;24m█\x1b[38;2;120;48;24m█\x1b[38;2;120;48;24m██\x1b[38;2;120;48;24m█\x1b[38;2;124;52;24m█\x1b[38;2;148;86;37m█\x1b[38;2;176;130;58m╝\x1b[38;2;139;94;60m▀\x1b[38;2;154;109;60m▀\x1b[38;2;173;127;59m╝\x1b[38;2;135;89;60m▀\x1b[38;2;123;62;39m█\x1b[38;2;120;48;24m█\x1b[38;2;120;48;24m██\x1b[38;2;122;50;24m█\x1b[38;2;132;60;24m█\x1b[38;2;170;101;26m▓\x1b[38;2;154;105;56m▄\x1b[38;2;123;96;86m▄\x1b[38;2;122;95;86m▄\x1b[38;2;122;87;75m╫\x1b[38;2;122;79;65m▀\x1b[38;2;121;75;59m▀\x1b[38;2;120;57;36m█\x1b[38;2;120;49;26m█\x1b[38;2;120;57;35m█\x1b[38;2;122;86;74m▄\x1b[38;2;123;96;87m▄\x1b[38;2;134;99;76m▄\x1b[38;2;173;110;35m▓\x1b[38;2;146;76;25m█\x1b[38;2;120;48;24m█\x1b[38;2;120;48;24m█\x1b[38;2;120;51;27m█\x1b[38;2;119;77;63m▌\x1b[38;2;105;103;102m▐\x1b[38;2;31;31;31m█\x1b[38;2;47;34;10m█\x1b[38;2;88;67;26m█\x1b[38;2;82;78;71m▄\x1b[38;2;80;80;80m▄\x1b[38;2;80;80;80m▄\x1b[38;2;83;83;83m▄\x1b[38;2;112;112;112mm\x1b[0m\n\x1b[38;2;128;128;128m           \x1b[38;2;118;96;89m╣\x1b[38;2;114;72;55m▓\x1b[38;2;130;102;81mÖ\x1b[38;2;117;102;84m╠\x1b[38;2;123;102;63m▀\x1b[38;2;165;115;20m▀\x1b[38;2;171;117;15m▀\x1b[38;2;192;132;17m▀\x1b[38;2;200;137;18m╣\x1b[38;2;50;34;4m█\x1b[38;2;58;23;12m█\x1b[38;2;119;48;24m█\x1b[38;2;120;48;24m█\x1b[38;2;127;55;24m█\x1b[38;2;148;78;26m█\x1b[38;2;180;118;35m▀\x1b[38;2;135;102;68mÖ\x1b[38;2;110;98;95mÜ\x1b[38;2;110;110;109m,\x1b[38;2;110;110;110m,\x1b[38;2;110;110;110m,,\x1b[38;2;110;110;110m,\x1b[38;2;118;107;104m\"\x1b[38;2;142;111;80m╙\x1b[38;2;180;120;37m╣\x1b[38;2;150;81;26m█\x1b[38;2;127;55;24m█\x1b[38;2;120;48;24m█\x1b[38;2;120;48;24m█\x1b[38;2;120;48;24m██\x1b[38;2;120;50;26m█\x1b[38;2;122;87;75mÑ\x1b[38;2;124;118;116m, \x1b[38;2;123;111;107m\\\"\x1b[38;2;118;100;94m╠\x1b[38;2;110;91;85m╠\x1b[38;2;109;91;85m╠\x1b[38;2;109;91;85m╠╠\x1b[38;2;111;92;84m╠\x1b[38;2;156;111;55m╫\x1b[38;2;170;106;33m▓\x1b[38;2;126;61;34m█\x1b[38;2;120;51;28m█\x1b[38;2;116;72;57m▌\x1b[38;2;101;98;95m▄\x1b[38;2;44;38;26m█\x1b[38;2;123;84;11m█\x1b[38;2;216;148;19m╫\x1b[38;2;177;122;17m▀\x1b[38;2;132;105;53m▀\x1b[38;2;123;102;63m▀\x1b[38;2;157;110;21m█\x1b[38;2;76;59;27m█\x1b[38;2;68;68;68m▓\x1b[0m\n\x1b[38;2;128;128;128m           \x1b[38;2;68;67;67m█\x1b[38;2;46;32;6m█\x1b[38;2;193;133;20m▓\x1b[38;2;224;154;23m╫\x1b[38;2;225;155;22m╫\x1b[38;2;227;155;20m╫\x1b[38;2;227;155;20m╫\x1b[38;2;191;130;17m▓\x1b[38;2;119;82;11m█\x1b[38;2;29;20;3m█\x1b[38;2;33;13;7m█\x1b[38;2;78;31;16m█\x1b[38;2;114;47;23m█\x1b[38;2;155;101;48m▌\x1b[38;2;150;120;66m╫\x1b[38;2;78;73;63m▄\x1b[38;2;27;26;24m█\x1b[38;2;24;12;8m█\x1b[38;2;54;24;14m█\x1b[38;2;56;25;14m█\x1b[38;2;31;15;9m█\x1b[38;2;5;4;4m█\x1b[38;2;6;6;6m█\x1b[38;2;43;43;43m█\x1b[38;2;87;86;85m▄ \x1b[38;2;163;134;83m╨\x1b[38;2;157;104;49m╣\x1b[38;2;122;51;25m█\x1b[38;2;120;48;24m█\x1b[38;2;120;48;24m██\x1b[38;2;121;49;24m█\x1b[38;2;147;76;25m█\x1b[38;2;154;104;53m▌\x1b[38;2;124;118;113mµ\x1b[38;2;88;88;88m▄\x1b[38;2;65;53;49m█\x1b[38;2;61;32;16m█\x1b[38;2;92;61;13m█\x1b[38;2;102;71;13m█\x1b[38;2;84;58;11m█\x1b[38;2;20;15;7m█\x1b[38;2;45;44;41m█\x1b[38;2;88;86;82m▄\x1b[38;2;119;113;110m░\x1b[38;2;121;71;55m▓\x1b[38;2;76;32;16m█\x1b[38;2;21;14;5m█\x1b[38;2;97;67;10m█\x1b[38;2;127;87;11m█\x1b[38;2;149;102;13m▓\x1b[38;2;213;146;19m╫\x1b[38;2;225;155;22m╫\x1b[38;2;225;155;22m╫\x1b[38;2;213;146;19m╫\x1b[38;2;73;50;7m█\x1b[38;2;49;49;49m█\x1b[0m\n\x1b[38;2;128;128;128m           \x1b[38;2;115;115;115m\\\"\x1b[38;2;95;92;87m║\x1b[38;2;70;58;34m█\x1b[38;2;65;50;23m█\x1b[38;2;65;50;23m███\x1b[38;2;78;65;46m█\x1b[38;2;95;86;82m▌\x1b[38;2;84;82;81m▌\x1b[38;2;42;42;42m█\x1b[38;2;20;8;5m█\x1b[38;2;88;37;20m█\x1b[38;2;105;79;70m▓\x1b[38;2;86;83;77m║\x1b[38;2;48;35;12m█\x1b[38;2;134;91;12m█\x1b[38;2;191;128;18m▀\x1b[38;2;205;134;21m╫\x1b[38;2;206;134;21m╫\x1b[38;2;160;95;20m█\x1b[38;2;91;44;15m█\x1b[38;2;16;8;3m█\x1b[38;2;0;0;0m█\x1b[38;2;35;35;35m█ \x1b[38;2;134;127;114m,\x1b[38;2;132;98;77m╫\x1b[38;2;121;51;27m█\x1b[38;2;120;48;24m█\x1b[38;2;120;48;24m██\x1b[38;2;120;50;26m█\x1b[38;2;135;96;70mÑ\x1b[38;2;112;101;81m╫\x1b[38;2;33;32;30m█\x1b[38;2;8;8;8m█\x1b[38;2;78;51;8m█\x1b[38;2;202;132;20m▓\x1b[38;2;223;151;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;219;150;19m╫\x1b[38;2;185;126;16m▀\x1b[38;2;95;65;8m█\x1b[38;2;40;30;10m█\x1b[38;2;59;46;26m█\x1b[38;2;88;43;23m█\x1b[38;2;64;26;13m█\x1b[38;2;12;10;10m█\x1b[38;2;63;63;63m█\x1b[38;2;81;81;81m▓\x1b[38;2;78;75;70m▓\x1b[38;2;68;55;31m█\x1b[38;2;65;50;23m█\x1b[38;2;65;50;23m█\x1b[38;2;67;54;27m█\x1b[38;2;90;85;76m▌\x1b[38;2;111;111;111m\\\"\x1b[0m\n\x1b[38;2;128;128;128m               \x1b[38;2;125;114;110m╔\x1b[38;2;120;90;79m▄\x1b[38;2;84;72;68m▄\x1b[38;2;105;79;50m▓\x1b[38;2;156;96;30m█\x1b[38;2;86;71;54m▀\x1b[38;2;62;61;61m▀\x1b[38;2;71;63;50m▀\x1b[38;2;105;74;17m█\x1b[38;2;112;77;11m█\x1b[38;2;144;99;14m█\x1b[38;2;216;148;19m╫\x1b[38;2;227;155;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;226;155;20m╫\x1b[38;2;173;119;16m▓\x1b[38;2;96;66;10m█\x1b[38;2;19;14;4m█\x1b[38;2;36;36;35m█\x1b[38;2;79;78;77m▀ \x1b[38;2;159;110;55m╫\x1b[38;2;154;83;24m█\x1b[38;2;122;50;24m█\x1b[38;2;121;49;24m█\x1b[38;2;121;49;24m█\x1b[38;2;120;48;24m█\x1b[38;2;121;50;25m█\x1b[38;2;151;100;53m▌\x1b[38;2;142;117;70m╫\x1b[38;2;67;63;57m▀\x1b[38;2;20;20;20m█\x1b[38;2;46;31;5m█\x1b[38;2;126;86;11m█\x1b[38;2;202;138;18m▓\x1b[38;2;227;155;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;226;155;20m╫\x1b[38;2;224;154;20m╫\x1b[38;2;214;148;22m╫\x1b[38;2;115;91;47m▀\x1b[38;2;62;61;60m▀\x1b[38;2;66;62;55m▀\x1b[38;2;100;73;23m█\x1b[38;2;111;77;13m█\x1b[38;2;103;75;23m█\x1b[38;2;74;68;58m▓\x1b[38;2;100;99;99m▄\x1b[0m\n\x1b[38;2;128;128;128m              \x1b[38;2;111;84;75m╫\x1b[38;2;130;76;32m▓\x1b[38;2;196;130;26m▌\x1b[38;2;151;119;64m▒\x1b[38;2;137;119;86m░\x1b[38;2;157;134;89m░\x1b[38;2;147;131;101m,\x1b[38;2;176;140;72m]\x1b[38;2;214;152;34m╫\x1b[38;2;226;155;22m╫\x1b[38;2;228;156;20m╫\x1b[38;2;228;156;20m╫\x1b[38;2;225;154;20m╫\x1b[38;2;199;136;17m▓\x1b[38;2;186;127;16m▓\x1b[38;2;172;118;18m▓\x1b[38;2;89;66;25m█\x1b[38;2;71;64;53m█\x1b[38;2;81;80;80m▄\x1b[38;2;83;82;80m▄\x1b[38;2;145;110;56m╫\x1b[38;2;177;117;38m╫\x1b[38;2;148;87;38m▓\x1b[38;2;174;106;27m▓\x1b[38;2;171;99;22m█\x1b[38;2;147;75;23m█\x1b[38;2;179;107;22m▓\x1b[38;2;156;84;23m█\x1b[38;2;121;49;24m█\x1b[38;2;120;48;24m█\x1b[38;2;130;58;24m█\x1b[38;2;153;84;27m█\x1b[38;2;180;122;39m╬\x1b[38;2;116;97;67m▄\x1b[38;2;50;50;50m█\x1b[38;2;10;8;6m█\x1b[38;2;48;39;21m█\x1b[38;2;121;87;22m█\x1b[38;2;185;127;16m▓\x1b[38;2;187;128;16m▓\x1b[38;2;210;144;18m╬\x1b[38;2;228;156;20m╫\x1b[38;2;227;156;21m╫\x1b[38;2;216;152;32m╫\x1b[38;2;185;143;63mN\x1b[38;2;147;131;101m,\x1b[38;2;157;134;91m,\x1b[38;2;160;135;88m░\x1b[38;2;166;134;74m╠\x1b[38;2;182;129;27m╫\x1b[38;2;92;67;19m█\x1b[38;2;51;51;51m█\x1b[0m\n\x1b[38;2;128;128;128m              \x1b[38;2;56;56;56m█\x1b[38;2;65;45;8m█\x1b[38;2;205;140;18m▓\x1b[38;2;222;152;20m╫\x1b[38;2;222;152;20m╫\x1b[38;2;222;152;20m╫╫\x1b[38;2;167;115;16m▓\x1b[38;2;108;75;12m█\x1b[38;2;107;74;12m█\x1b[38;2;107;74;12m██\x1b[38;2;105;74;16m█\x1b[38;2;83;72;51m█\x1b[38;2;71;70;69m▀\x1b[38;2;77;77;76m▀\x1b[38;2;114;114;114m`\x1b[38;2;99;99;99m╨\x1b[38;2;71;71;71m▀\x1b[38;2;70;69;69m▀\x1b[38;2;64;44;38m█\x1b[38;2;72;39;14m█\x1b[38;2;100;67;13m█\x1b[38;2;74;41;13m█\x1b[38;2;77;44;13m█\x1b[38;2;100;67;13m█\x1b[38;2;69;36;14m█\x1b[38;2;58;25;14m█\x1b[38;2;58;25;14m█\x1b[38;2;58;25;14m██\x1b[38;2;58;25;14m█\x1b[38;2;59;28;17m█\x1b[38;2;66;56;52m█\x1b[38;2;70;70;70m▀\x1b[38;2;76;76;76m▀\x1b[38;2;114;114;114m`\x1b[38;2;100;99;99m╨\x1b[38;2;71;71;70m▀\x1b[38;2;72;70;68m▀\x1b[38;2;92;73;36m█\x1b[38;2;107;74;12m█\x1b[38;2;107;74;12m██\x1b[38;2;151;104;15m▓\x1b[38;2;218;149;20m╫\x1b[38;2;222;152;20m╫\x1b[38;2;222;152;20m╫\x1b[38;2;222;152;20m╫\x1b[38;2;218;149;19m╫\x1b[38;2;95;66;10m█\x1b[38;2;38;38;38m█\x1b[0m\n\x1b[38;2;128;128;128m              \x1b[38;2;118;118;118m`\x1b[38;2;96;94;89m║\x1b[38;2;63;54;38m█\x1b[38;2;58;49;32m█\x1b[38;2;58;49;32m███\x1b[38;2;84;79;70m▌\x1b[38;2;111;111;111m`\x1b[38;2;111;111;111m`\x1b[38;2;111;111;111m``\x1b[38;2;112;112;112m`\x1b[38;2;122;122;122m`      \x1b[38;2;118;118;118m`\x1b[38;2;111;111;111m`\x1b[38;2;111;111;111m``````````\x1b[38;2;112;112;112m`\x1b[38;2;122;122;122m`      \x1b[38;2;118;118;118m`\x1b[38;2;111;111;111m`\x1b[38;2;111;111;111m``\x1b[38;2;91;88;81m▀\x1b[38;2;60;51;34m█\x1b[38;2;58;49;32m█\x1b[38;2;58;49;32m██\x1b[38;2;60;50;33m█\x1b[38;2;89;85;78m▀\x1b[38;2;116;116;116m`\x1b[0m\n\x1b[0;37;40m \x1b[0;31;40m▄▄██▀▀▀▀▀▀\x1b[0;37;40m  \x1b[0;31;40m███\x1b[0;37;40m     \x1b[0;31;40m███\x1b[0;37;40m \x1b[0;31;40m███\x1b[0;37;40m       \x1b[0;31;40m██\x1b[0;37;40m   \x1b[0;31;40m▄▄██▀▀▀▀▀\x1b[0;37;40m \x1b[0;31;40m███\x1b[0;37;40m     \x1b[0;31;40m███\x1b[0;37;40m  \x1b[0;31;40m▄\x1b[0;31;41m   \x1b[0;31;40m▀▀▀▀█\x1b[0;37;40m \x1b[0;31;40m███▀▀██▄▄\x1b[0;37;40m          \x1b[0;31;40m▄▄██▀▀▀▀▀\x1b[0;37;40m \x1b[0;31;40m███\x1b[0;37;40m        \x1b[0;31;40m███\x1b[0;37;40m  \x1b[0m
-\x1b[0;91;41m░░░\x1b[0;31;40m▀\x1b[0;37;40m         \x1b[0;91;41m░░░\x1b[0;37;40m     \x1b[0;91;41m░░░\x1b[0;37;40m \x1b[0;91;41m░░░\x1b[0;37;40m       \x1b[0;91;41m░░\x1b[0;37;40m \x1b[0;31;40m▄\x1b[0;91;41m░░\x1b[0;31;40m▀\x1b[0;37;40m        \x1b[0;91;41m░░░\x1b[0;37;40m     \x1b[0;91;41m░░░\x1b[0;37;40m \x1b[0;91;41m░░░\x1b[0;31;40m▀\x1b[0;37;40m       \x1b[0;91;41m░░░\x1b[0;37;40m    \x1b[0;31;40m▀\x1b[0;91;41m░░\x1b[0;31;40m▄\x1b[0;37;40m      \x1b[0;31;40m▄\x1b[0;91;41m░░\x1b[0;31;40m▀\x1b[0;37;40m        \x1b[0;91;41m░░░\x1b[0;37;40m        \x1b[0;91;41m░░░\x1b[0;37;40m  \x1b[0m
-\x1b[0;91;41m▓▓▓\x1b[0;37;40m          \x1b[0;91;41m▓▓▓\x1b[0;37;40m     \x1b[0;91;41m▓▓▓\x1b[0;37;40m \x1b[0;91;41m▓▓▓\x1b[0;37;40m       \x1b[0;91;41m▓▓\x1b[0;37;40m \x1b[0;91;41m▓▓▓\x1b[0;37;40m         \x1b[0;91;41m▓▓▓\x1b[0;37;40m    \x1b[0;91;40m▄\x1b[0;91;41m▓▓\x1b[0;91;40m▀\x1b[0;37;40m \x1b[0;91;41m▓▓▓\x1b[0;37;40m        \x1b[0;91;41m▓▓▓\x1b[0;37;40m     \x1b[0;91;41m▓▓▓\x1b[0;37;40m      \x1b[0;91;41m▓▓▓\x1b[0;37;40m         \x1b[0;91;41m▓▓▓\x1b[0;37;40m        \x1b[0;91;41m▓▓▓\x1b[0;37;40m  \x1b[0m
-\x1b[0;93;40m▄▄▄▄▄▄▄▄▄▄▄\x1b[0;37;40m  \x1b[0;93;40m▄▄▄▄▄▄▄▄▄▄▄\x1b[0;37;40m \x1b[0;93;40m▄▄▄\x1b[0;37;40m       \x1b[0;93;40m▄▄\x1b[0;37;40m \x1b[0;93;40m▄▄▄\x1b[0;37;40m         \x1b[0;93;40m▄▄▄▄▄▄▄▄▄▄\x1b[0;37;40m  \x1b[0;93;40m▄▄▄▄▄▄▄\x1b[0;37;40m    \x1b[0;93;40m▄▄▄\x1b[0;37;40m     \x1b[0;93;40m▄▄▄\x1b[0;37;40m      \x1b[0;93;40m▄▄▄\x1b[0;37;40m         \x1b[0;93;40m▄▄▄\x1b[0;37;40m        \x1b[0;93;40m▄▄▄\x1b[0;37;40m  \x1b[0m
-\x1b[0;37;40m        \x1b[0;93;40m▀▀\x1b[0;93;43m▓▓\x1b[0;37;40m \x1b[0;93;43m▓▓▓\x1b[0;37;40m     \x1b[0;93;43m▓▓▓\x1b[0;37;40m \x1b[0;93;43m▓▓▓\x1b[0;37;40m       \x1b[0;93;43m▓▓\x1b[0;37;40m \x1b[0;93;43m▓▓▓\x1b[0;37;40m         \x1b[0;93;43m▓▓▓\x1b[0;37;40m   \x1b[0;93;40m▀▀\x1b[0;93;43m▓▓▓\x1b[0;37;40m \x1b[0;93;43m▓▓▓\x1b[0;37;40m        \x1b[0;93;43m▓▓▓\x1b[0;37;40m     \x1b[0;93;43m▓▓▓\x1b[0;37;40m      \x1b[0;93;43m▓▓▓\x1b[0;37;40m         \x1b[0;93;43m▓▓▓\x1b[0;37;40m        \x1b[0;93;43m▓▓▓\x1b[0;37;40m  \x1b[0m
-\x1b[0;37;40m         \x1b[0;33;40m▄\x1b[0;93;43m░░\x1b[0;37;40m \x1b[0;93;43m░░░\x1b[0;37;40m     \x1b[0;93;43m░░░\x1b[0;37;40m  \x1b[0;33;40m▀\x1b[0;93;43m░░\x1b[0;33;40m▄▄\x1b[0;37;40m  \x1b[0;33;40m▄▄\x1b[0;93;43m░\x1b[0;33;40m▀\x1b[0;37;40m  \x1b[0;33;40m▀\x1b[0;93;43m░░\x1b[0;33;40m▄▄\x1b[0;37;40m      \x1b[0;93;43m░░░\x1b[0;37;40m     \x1b[0;93;43m░░░\x1b[0;37;40m \x1b[0;93;43m░░░\x1b[0;37;40m      \x1b[0;33;40m▄\x1b[0;37;40m \x1b[0;93;43m░░░\x1b[0;37;40m  \x1b[0;33;40m▄▄\x1b[0;93;43m░░\x1b[0;33;40m▀\x1b[0;37;40m        \x1b[0;33;40m▀\x1b[0;93;43m░░\x1b[0;33;40m▄▄\x1b[0;37;40m      \x1b[0;33;40m▀\x1b[0;93;43m░░\x1b[0;33;40m▄\x1b[0;37;40m       \x1b[0;33;40m▀\x1b[0;93;43m░░\x1b[0;33;40m▄\x1b[0;37;40m \x1b[0m
-\x1b[0;37;40m \x1b[0;33;40m▀▀▀▀▀▀▀▀▀▀\x1b[0;37;40m  \x1b[0;33;40m▀▀▀\x1b[0;37;40m     \x1b[0;33;40m▀▀▀\x1b[0;37;40m     \x1b[0;33;40m▀▀▀▀▀\x1b[0;37;40m        \x1b[0;33;40m▀▀▀▀▀▀▀\x1b[0;37;40m \x1b[0;33;40m▀▀▀\x1b[0;37;40m     \x1b[0;33;40m▀▀▀\x1b[0;37;40m \x1b[0;33;40m▀▀▀▀▀▀▀▀▀▀\x1b[0;37;40m \x1b[0;33;40m▀▀▀▀▀▀▀\x1b[0;37;40m              \x1b[0;33;40m▀▀▀▀▀▀▀\x1b[0;37;40m    \x1b[0;33;40m▀▀▀▀▀▀▀\x1b[0;37;40m    \x1b[0;33;40m▀▀\x1b[0m";
+const GOOSE_BANNER: &str = "\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m                             \x1b[38;2;110;109;109m▐\x1b[38;2;77;76;73m▒\x1b[38;2;58;56;52m▓\x1b[38;2;59;57;51m▓\x1b[38;2;59;57;50m▓\x1b[38;2;59;57;50m▓\x1b[38;2;58;57;50m▓\x1b[38;2;57;55;50m▓\x1b[38;2;70;68;65m▓\x1b[38;2;103;102;101m░\x1b[0m\n\x1b[38;2;128;128;128m                           \x1b[38;2;108;107;104m░\x1b[38;2;78;77;67m▒\x1b[38;2;78;69;44m▓\x1b[38;2;123;95;40m▓\x1b[38;2;157;121;35m▒\x1b[38;2;177;147;31m░\x1b[38;2;189;162;28m░\x1b[38;2;190;163;28m░\x1b[38;2;182;153;30m░\x1b[38;2;163;127;34m▒\x1b[38;2;132;100;38m▒\x1b[38;2;85;70;42m▓\x1b[38;2;69;65;59m▓\x1b[38;2;100;99;97m░\x1b[0m\n\x1b[38;2;128;128;128m                         \x1b[38;2;100;100;100m░\x1b[38;2;63;63;63m▓\x1b[38;2;73;67;39m▓\x1b[38;2;151;132;32m▒\x1b[38;2;203;173;28m░\x1b[38;2;213;180;29m░\x1b[38;2;216;182;30m░\x1b[38;2;207;176;29m░\x1b[38;2;207;177;28m░\x1b[38;2;219;187;28m░\x1b[38;2;225;192;29m░\x1b[38;2;222;187;30m░\x1b[38;2;208;172;31m░\x1b[38;2;179;140;35m░\x1b[38;2;137;104;37m▒\x1b[38;2;76;63;37m▓\x1b[38;2;57;56;56m▓\x1b[38;2;101;101;100m░\x1b[0m\n\x1b[38;2;128;128;128m                       \x1b[38;2;109;109;109m▐\x1b[38;2;63;63;63m▓\x1b[38;2;42;41;35m▓\x1b[38;2;61;57;36m▓\x1b[38;2;103;91;35m▓\x1b[38;2;178;154;31m░\x1b[38;2;225;192;29m░\x1b[38;2;226;193;29m░\x1b[38;2;190;163;28m▒\x1b[38;2;98;86;26m▓\x1b[38;2;80;70;25m▓\x1b[38;2;169;146;27m▒\x1b[38;2;224;192;28m░\x1b[38;2;225;193;29m░\x1b[38;2;226;192;29m░\x1b[38;2;224;190;29m░\x1b[38;2;183;156;29m▒\x1b[38;2;86;75;26m▓\x1b[38;2;47;46;45m▌\x1b[38;2;97;97;96m░\x1b[0m\n\x1b[38;2;128;128;128m                       \x1b[38;2;107;107;107m▐\x1b[38;2;57;57;57m▓\x1b[38;2;60;52;27m▓\x1b[38;2;143;115;29m▓\x1b[38;2;199;161;29m░\x1b[38;2;216;181;29m░\x1b[38;2;226;193;29m░\x1b[38;2;226;193;29m░\x1b[38;2;196;168;28m░\x1b[38;2;121;105;26m▀\x1b[38;2;106;92;26m▓\x1b[38;2;180;154;27m▒\x1b[38;2;222;189;29m░\x1b[38;2;217;181;30m░\x1b[38;2;214;177;31m░\x1b[38;2;213;177;32m░\x1b[38;2;176;146;30m▒\x1b[38;2;83;71;27m▓\x1b[38;2;47;46;45m▌\x1b[38;2;97;97;96m░\x1b[0m\n\x1b[38;2;128;128;128m                        \x1b[38;2;79;79;79m▀\x1b[38;2;67;58;53m▀\x1b[38;2;87;56;39m▓\x1b[38;2;111;72;30m▓\x1b[38;2;142;113;28m▒\x1b[38;2;168;141;28m▄\x1b[38;2;185;148;29m▄\x1b[38;2;195;152;30m░\x1b[38;2;193;150;30m░\x1b[38;2;196;154;30m░\x1b[38;2;204;164;32m░\x1b[38;2;202;162;34m░\x1b[38;2;185;139;38m░\x1b[38;2;172;122;40m░\x1b[38;2;165;113;39m░\x1b[38;2;134;91;35m▓\x1b[38;2;67;50;29m▓\x1b[38;2;46;46;45m▌\x1b[38;2;97;97;96m░\x1b[0m\n\x1b[38;2;128;128;128m                          \x1b[38;2;86;85;85m▀\x1b[38;2;68;68;67m▀\x1b[38;2;67;67;67m▀\x1b[38;2;71;64;59m▀\x1b[38;2;82;55;41m▓\x1b[38;2;101;58;31m▓\x1b[38;2;130;78;34m▓\x1b[38;2;153;96;37m▒\x1b[38;2;165;113;39m░\x1b[38;2;173;124;41m░\x1b[38;2;173;124;41m░\x1b[38;2;156;109;39m▒\x1b[38;2;114;72;33m▓\x1b[38;2;85;54;37m▓\x1b[38;2;74;62;55m▀\x1b[38;2;79;78;78m▀\x1b[38;2;109;109;109m░\x1b[0m\n\x1b[38;2;128;128;128m                              \x1b[38;2;92;92;92m▀\x1b[38;2;81;77;69m▀\x1b[38;2;92;75;47m▓\x1b[38;2;113;85;35m▓\x1b[38;2;150;109;39m▒\x1b[38;2;172;123;41m░\x1b[38;2;173;124;41m░\x1b[38;2;144;104;38m▒\x1b[38;2;70;55;30m▓\x1b[38;2;46;46;45m▌\x1b[38;2;97;97;96m░\x1b[0m\n\x1b[38;2;128;128;128m                               \x1b[38;2;107;107;107m▐\x1b[38;2;57;57;57m▓\x1b[38;2;56;46;30m▓\x1b[38;2;128;94;36m▓\x1b[38;2;171;123;41m░\x1b[38;2;172;123;41m░\x1b[38;2;156;109;39m▒\x1b[38;2;114;72;33m▓\x1b[38;2;85;54;37m▓\x1b[38;2;74;62;55m▓\x1b[38;2;67;67;66m▄\x1b[38;2;67;66;66m▄\x1b[38;2;67;66;66m▄\x1b[38;2;67;66;66m▄\x1b[38;2;79;78;79m▄\x1b[38;2;109;109;109m░\x1b[0m\n\x1b[38;2;128;128;128m                               \x1b[38;2;106;106;106m▐\x1b[38;2;58;58;57m▓\x1b[38;2;57;47;30m▓\x1b[38;2;126;94;37m▓\x1b[38;2;169;122;41m░\x1b[38;2;172;123;41m░\x1b[38;2;165;113;39m░\x1b[38;2;145;85;35m▓\x1b[38;2;127;73;37m▓\x1b[38;2;113;85;48m▀\x1b[38;2;104;80;50m▀\x1b[38;2;105;49;40m▓\x1b[38;2;112;32;37m▓\x1b[38;2;125;33;41m▓\x1b[38;2;119;38;47m▓\x1b[38;2;83;51;54m▓\x1b[38;2;61;59;59m▀\x1b[38;2;59;58;58m▓\x1b[38;2;71;71;71m▄\x1b[38;2;105;105;105m░\x1b[0m\n\x1b[38;2;128;128;128m                             \x1b[38;2;109;109;109m▐\x1b[38;2;75;73;73m▒\x1b[38;2;67;62;53m▓\x1b[38;2;97;87;57m▒\x1b[38;2;107;95;56m▀\x1b[38;2;88;76;47m▓\x1b[38;2;94;75;41m▓\x1b[38;2;139;102;41m▒\x1b[38;2;163;116;41m░\x1b[38;2;159;110;40m░\x1b[38;2;140;98;41m▒\x1b[38;2;98;79;47m▓\x1b[38;2;87;73;52m▓\x1b[38;2;121;89;57m▒\x1b[38;2;149;85;57m░\x1b[38;2;166;50;49m░\x1b[38;2;168;48;53m▒\x1b[38;2;140;86;65m░\x1b[38;2;108;97;67m▀\x1b[38;2;68;63;50m▓\x1b[38;2;45;44;42m▓\x1b[38;2;48;48;47m▓\x1b[38;2;65;65;65m▓\x1b[38;2;104;104;104m░\x1b[0m\n\x1b[38;2;128;128;128m                           \x1b[38;2;111;111;111m▐\x1b[38;2;70;70;70m▒\x1b[38;2;54;43;42m▓\x1b[38;2;75;38;34m▓\x1b[38;2;101;53;40m▌\x1b[38;2;133;100;66m░\x1b[38;2;140;120;76m░\x1b[38;2;111;103;61m▒\x1b[38;2;90;86;50m▓\x1b[38;2;80;73;47m▓\x1b[38;2;74;64;45m▓\x1b[38;2;74;64;45m▓\x1b[38;2;86;74;51m▓\x1b[38;2;116;98;67m░\x1b[38;2;136;99;70m░\x1b[38;2;143;67;54m▒\x1b[38;2;153;44;44m▓\x1b[38;2;172;39;49m▒\x1b[38;2;174;51;55m░\x1b[38;2;162;99;73m░\x1b[38;2;152;128;85m░\x1b[38;2;142;125;83m░\x1b[38;2;116;103;71m▐\x1b[38;2;67;55;43m▓\x1b[38;2;55;45;46m▌\x1b[38;2;95;91;92m░\x1b[0m\n\x1b[38;2;128;128;128m                           \x1b[38;2;100;100;98m░\x1b[38;2;64;62;57m▓\x1b[38;2;64;38;34m▓\x1b[38;2;123;36;40m▓\x1b[38;2;157;37;45m▓\x1b[38;2;153;41;45m▓\x1b[38;2;149;58;51m▒\x1b[38;2;148;97;68m░\x1b[38;2;146;119;78m░\x1b[38;2;142;116;78m░\x1b[38;2;141;114;78m░\x1b[38;2;141;114;78m░\x1b[38;2;142;100;71m░\x1b[38;2;147;65;55m▒\x1b[38;2;155;45;47m▓\x1b[38;2;166;45;50m▒\x1b[38;2;174;46;53m▒\x1b[38;2;177;47;54m▒\x1b[38;2;173;46;53m▒\x1b[38;2;159;45;48m▒\x1b[38;2;151;59;53m▒\x1b[38;2;156;100;72m░\x1b[38;2;156;106;75m░\x1b[38;2;151;59;54m▒\x1b[38;2;133;38;45m▓\x1b[38;2;83;45;44m▓\x1b[38;2;67;64;59m▓\x1b[38;2;97;96;94m░\x1b[0m\n\x1b[38;2;128;128;128m                   \x1b[38;2;109;109;109m▄\x1b[38;2;109;109;109m▄\x1b[38;2;109;109;109m▄\x1b[38;2;109;109;109m▄▄▄\x1b[38;2;98;96;94m▄\x1b[38;2;70;62;58m▓\x1b[38;2;69;57;42m▓\x1b[38;2;109;95;57m▒\x1b[38;2;127;102;59m▒\x1b[38;2;111;62;41m▓\x1b[38;2;115;40;35m▓\x1b[38;2;149;45;45m▓\x1b[38;2;168;48;52m▒\x1b[38;2;159;43;48m▓\x1b[38;2;153;40;45m▓\x1b[38;2;153;40;45m▓\x1b[38;2;152;40;45m▓\x1b[38;2;149;40;44m▓\x1b[38;2;152;39;44m▓\x1b[38;2;166;37;47m▓\x1b[38;2;169;47;52m▒\x1b[38;2;164;85;67m░\x1b[38;2;162;110;78m░\x1b[38;2;162;111;78m░\x1b[38;2;163;95;72m░\x1b[38;2;166;54;54m░\x1b[38;2;172;38;50m▒\x1b[38;2;167;41;49m▒\x1b[38;2;152;44;46m▓\x1b[38;2;127;50;42m▓\x1b[38;2;115;66;48m▀\x1b[38;2;121;95;65m░\x1b[38;2;112;100;68m▒\x1b[38;2;80;69;48m▓\x1b[38;2;60;51;36m▓\x1b[38;2;60;51;36m▓\x1b[38;2;59;51;36m▓\x1b[38;2;59;51;36m▓\x1b[38;2;58;49;36m▓\x1b[38;2;54;44;35m▓\x1b[38;2;64;54;49m▓\x1b[38;2;92;88;87m▄\x1b[0m\n\x1b[38;2;128;128;128m                 \x1b[38;2;94;91;89m▄\x1b[38;2;71;60;54m▓\x1b[38;2;61;47;32m▓\x1b[38;2;72;61;31m▓\x1b[38;2;78;70;30m▓\x1b[38;2;78;71;30m▓\x1b[38;2;79;71;30m▓\x1b[38;2;79;71;30m▓\x1b[38;2;88;69;31m▓\x1b[38;2;112;66;32m▓\x1b[38;2;130;77;40m▓\x1b[38;2;139;108;58m░\x1b[38;2;134;109;61m░\x1b[38;2;110;65;41m▓\x1b[38;2;107;53;38m▓\x1b[38;2;136;87;61m░\x1b[38;2;156;92;68m░\x1b[38;2;163;53;52m▒\x1b[38;2;171;36;49m▒\x1b[38;2;164;36;47m▒\x1b[38;2;157;39;46m▒\x1b[38;2;149;48;47m▒\x1b[38;2;147;56;50m▀\x1b[38;2;148;56;50m▀\x1b[38;2;150;52;49m▀\x1b[38;2;155;44;46m▓\x1b[38;2;162;39;47m▓\x1b[38;2;169;40;49m▒\x1b[38;2;169;38;49m▓\x1b[38;2;157;35;44m▓\x1b[38;2;139;33;38m▓\x1b[38;2;112;35;32m▓\x1b[38;2;108;56;40m▓\x1b[38;2;134;103;66m░\x1b[38;2;128;113;73m░\x1b[38;2;75;69;52m▓\x1b[38;2;60;53;39m▓\x1b[38;2;103;79;37m▓\x1b[38;2;136;99;37m▒\x1b[38;2;154;112;39m▒\x1b[38;2;166;119;40m░\x1b[38;2;166;120;40m░\x1b[38;2;160;111;39m░\x1b[38;2;146;91;36m▒\x1b[38;2;116;69;33m▓\x1b[38;2;62;44;31m▓\x1b[38;2;50;49;49m▓\x1b[38;2;98;98;98m░\x1b[0m\n\x1b[38;2;128;128;128m               \x1b[38;2;108;108;108m▐\x1b[38;2;59;59;59m▓\x1b[38;2;55;44;29m▓\x1b[38;2;119;82;30m▓\x1b[38;2;171;122;30m▒\x1b[38;2;202;164;29m░\x1b[38;2;218;185;29m░\x1b[38;2;210;174;31m░\x1b[38;2;196;162;31m░\x1b[38;2;172;146;29m▄\x1b[38;2;147;120;28m▒\x1b[38;2;117;78;29m▓\x1b[38;2;100;62;35m▓\x1b[38;2;104;82;47m▓\x1b[38;2;104;83;50m▓\x1b[38;2;98;55;37m▓\x1b[38;2;104;37;30m▓\x1b[38;2;130;34;36m▓\x1b[38;2;143;34;40m▓\x1b[38;2;135;34;37m▓\x1b[38;2;126;39;37m▓\x1b[38;2;120;58;44m▓\x1b[38;2;116;77;53m▀\x1b[38;2;118;95;66m░\x1b[38;2;119;106;73m▄\x1b[38;2;119;106;73m▄\x1b[38;2;118;99;67m▄\x1b[38;2;114;79;52m▒\x1b[38;2;115;60;41m▓\x1b[38;2;123;43;37m▓\x1b[38;2;133;33;36m▓\x1b[38;2;142;33;39m▓\x1b[38;2;132;32;37m▓\x1b[38;2;94;32;30m▓\x1b[38;2;79;45;33m▓\x1b[38;2;96;76;47m▓\x1b[38;2;96;87;56m▓\x1b[38;2;73;69;57m▀\x1b[38;2;59;59;58m▀\x1b[38;2;60;59;58m▀\x1b[38;2;73;66;53m▀\x1b[38;2;105;82;43m▓\x1b[38;2;125;92;36m▓\x1b[38;2;125;92;36m▓\x1b[38;2;125;92;36m▓\x1b[38;2;125;91;36m▓\x1b[38;2;112;85;40m▓\x1b[38;2;79;68;51m▀\x1b[38;2;72;72;71m▀\x1b[38;2;107;106;106m░\x1b[0m\n\x1b[38;2;128;128;128m                \x1b[38;2;86;86;86m▀\x1b[38;2;83;79;60m▀\x1b[38;2;121;107;40m▓\x1b[38;2;143;124;27m▒\x1b[38;2;144;125;27m▒\x1b[38;2;138;117;28m▒\x1b[38;2;123;97;32m▓\x1b[38;2;105;81;40m▓\x1b[38;2;82;73;57m▀\x1b[38;2;68;67;66m▀\x1b[38;2;67;67;66m▀\x1b[38;2;67;67;66m▀\x1b[38;2;67;67;66m▀\x1b[38;2;67;60;59m▀\x1b[38;2;66;43;39m▓\x1b[38;2;72;32;28m▓\x1b[38;2;87;30;31m▓\x1b[38;2;96;30;32m▓\x1b[38;2;94;34;29m▓\x1b[38;2;97;49;37m▓\x1b[38;2;105;80;57m▒\x1b[38;2;106;94;64m▄\x1b[38;2;99;82;50m▓\x1b[38;2;95;75;41m▓\x1b[38;2;95;75;41m▀\x1b[38;2;96;78;45m▓\x1b[38;2;99;87;53m▓\x1b[38;2;96;82;53m▓\x1b[38;2;82;55;41m▓\x1b[38;2;78;37;33m▓\x1b[38;2;89;32;33m▓\x1b[38;2;83;29;32m▓\x1b[38;2;47;26;27m▓\x1b[38;2;34;33;33m▓\x1b[38;2;55;54;54m▓\x1b[38;2;79;79;79m▀\x1b[38;2;109;109;109m░   \x1b[38;2;86;86;85m▀\x1b[38;2;68;68;67m▀\x1b[38;2;67;67;67m▀\x1b[38;2;67;67;66m▀\x1b[38;2;67;67;66m▀\x1b[38;2;79;79;78m▀\x1b[38;2;109;109;109m░\x1b[0m\n\x1b[38;2;128;128;128m                  \x1b[38;2;92;92;92m▀\x1b[38;2;77;77;77m▀\x1b[38;2;76;76;76m▀\x1b[38;2;76;76;76m▀\x1b[38;2;76;76;76m▀\x1b[38;2;86;86;86m▀      \x1b[38;2;92;92;92m▀\x1b[38;2;77;77;77m▀\x1b[38;2;76;76;76m▀\x1b[38;2;73;67;66m▀\x1b[38;2;65;45;42m▓\x1b[38;2;55;32;28m▓\x1b[38;2;41;32;31m▓\x1b[38;2;47;42;34m▓\x1b[38;2;83;67;38m▓\x1b[38;2;124;96;40m▒\x1b[38;2;170;134;37m░\x1b[38;2;186;149;35m░\x1b[38;2;154;130;35m▀\x1b[38;2;135;118;35m▀\x1b[38;2;134;117;35m▀\x1b[38;2;132;116;33m▀\x1b[38;2;128;111;29m▀\x1b[38;2;116;96;27m▀\x1b[38;2;93;65;28m▓\x1b[38;2;78;52;38m▓\x1b[38;2;77;67;62m▓\x1b[38;2;87;86;86m▄\x1b[0m\n\x1b[38;2;128;128;128m                                  \x1b[38;2;99;99;99m░\x1b[38;2;87;87;87m▀\x1b[38;2;86;86;86m▀\x1b[38;2;75;75;75m▀\x1b[38;2;49;49;49m▓\x1b[38;2;48;45;32m▓\x1b[38;2;84;75;29m▓\x1b[38;2;123;104;28m▓\x1b[38;2;166;133;33m▒\x1b[38;2;199;159;34m░\x1b[38;2;215;180;31m░\x1b[38;2;225;192;29m░\x1b[38;2;225;193;29m░\x1b[38;2;218;182;29m░\x1b[38;2;199;157;30m░\x1b[38;2;156;118;29m▒\x1b[38;2;75;61;27m▓\x1b[38;2;47;46;46m▌\x1b[38;2;97;97;97m░\x1b[0m\n\x1b[38;2;128;128;128m                                      \x1b[38;2;105;105;105m░\x1b[38;2;95;95;95m▀\x1b[38;2;95;95;95m▀\x1b[38;2;91;87;82m▀\x1b[38;2;81;70;52m▓\x1b[38;2;78;64;32m▓\x1b[38;2;86;74;29m▓\x1b[38;2;91;81;28m▓\x1b[38;2;91;81;28m▓\x1b[38;2;91;81;28m▓\x1b[38;2;91;81;28m▓\x1b[38;2;92;84;41m▓\x1b[38;2;94;91;75m▀\x1b[38;2;102;102;101m░\x1b[0m\n\x1b[38;2;128;128;128m                                           \x1b[38;2;103;103;103m░\x1b[38;2;102;102;102m░\x1b[38;2;102;102;102m░\x1b[38;2;102;102;102m░░░\x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m\n\x1b[38;2;128;128;128m \x1b[0m";
 
 pub fn print_startup_banner() {
     if !std::io::stdout().is_terminal() {
@@ -3442,43 +4362,781 @@ pub fn render_top_bar() {
     }
 }
 
+fn scrollbar_thumb_row(
+    row: usize,
+    content_rows: usize,
+    total_lines: usize,
+    scroll_offset: usize,
+) -> bool {
+    if total_lines <= content_rows || content_rows == 0 {
+        return false;
+    }
+    let thumb_size = ((content_rows * content_rows) / total_lines).max(1);
+    let max_scroll = total_lines - content_rows;
+    let scroll_frac = if max_scroll > 0 {
+        scroll_offset as f64 / max_scroll as f64
+    } else {
+        0.0
+    };
+    let thumb_start = 1 + (scroll_frac * (content_rows - thumb_size) as f64).round() as usize;
+    let thumb_end = thumb_start + thumb_size;
+    row >= thumb_start && row < thumb_end
+}
+
+pub fn render_left_bottom_pane() {
+    if !std::io::stdout().is_terminal() {
+        return;
+    }
+    let dirty = LEFT_BOTTOM_DIRTY.load(std::sync::atomic::Ordering::Relaxed);
+    if !dirty {
+        return;
+    }
+    LEFT_BOTTOM_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    let se = stored_scroll_end();
+    let lb_h = left_bottom_height(se);
+    if lb_h < 1 {
+        return;
+    }
+    let left_w = left_pane_width();
+    let sep_row = se - lb_h;
+    if sep_row < 1 {
+        return;
+    }
+
+    let lines = LEFT_BOTTOM_LINES.lock().unwrap();
+    let total = lines.len();
+    let start = if total > lb_h { total - lb_h } else { 0 };
+
+    let bg = "\x1b[48;2;28;30;38m";
+    let sep_color = "\x1b[38;2;50;52;62m";
+    let label_color = "\x1b[38;2;120;125;140m";
+    let reset = "\x1b[0m";
+
+    let top_end = left_top_end();
+
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let mut out = String::new();
+    out.push_str("\x1b7\x1b[?69l\x1b[r");
+
+    let sep_str: String = "─".repeat(left_w.saturating_sub(7));
+    out.push_str(&format!(
+        "\x1b[{};1H{}{}{} Tools {}{}",
+        sep_row, bg, sep_color, sep_str, label_color, bg
+    ));
+    let sep_vis = sep_str.chars().count() + 7;
+    let sep_pad = left_w.saturating_sub(sep_vis);
+    if sep_pad > 0 {
+        out.push_str(&" ".repeat(sep_pad));
+    }
+    out.push_str(reset);
+
+    for (i, row) in (0..lb_h).enumerate() {
+        let line_idx = start + i;
+        let r = sep_row + 1 + row;
+        let content = if line_idx < lines.len() {
+            lines[line_idx].clone()
+        } else {
+            String::new()
+        };
+        let reapply = content.replace("\x1b[0m", &format!("\x1b[0m{}", bg));
+        let vis = visible_len(&content);
+        let pad = left_w.saturating_sub(vis);
+        out.push_str(&format!(
+            "\x1b[{};1H{}{}{}{}",
+            r,
+            bg,
+            reapply,
+            " ".repeat(pad),
+            reset
+        ));
+    }
+
+    let input_col = INPUT_CURSOR_COL.load(std::sync::atomic::Ordering::Relaxed);
+    let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let h = STORED_TERM_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    let input_row = h.saturating_sub(3 + wrap);
+    out.push_str(&format!(
+        "\x1b[?69h\x1b[1;{}r\x1b[1;{}s\x1b[{};{}H",
+        top_end.max(1),
+        left_w,
+        input_row.max(1),
+        input_col.max(1)
+    ));
+    let _ = std::io::stdout().write_all(out.as_bytes());
+    let _ = std::io::stdout().flush();
+}
+
+pub fn render_right_pane() {
+    let mut stdout = std::io::stdout();
+    if !stdout.is_terminal() {
+        return;
+    }
+    if let Some((h, w)) = Term::stdout().size_checked() {
+        if h < 8 || w < 20 {
+            return;
+        }
+        let h = u16::max(h, 8);
+        let w = u16::max(w, 20);
+        STORED_TERM_WIDTH.store(w as usize, std::sync::atomic::Ordering::Relaxed);
+        STORED_TERM_HEIGHT.store(h as usize, std::sync::atomic::Ordering::Relaxed);
+
+        let scroll_end = stored_scroll_end();
+        if scroll_end < 1 {
+            return;
+        }
+
+        let left_width = ((w as usize) - 1) / 2;
+        let right_width = (w as usize) - left_width - 1;
+        let div_col = left_width + 1;
+        let right_start_col = left_width + 2;
+
+        let flash_bg = right_pane_flash_bg();
+        let flashing = flash_bg.is_some();
+
+        let cur_w = (w as usize);
+        let cur_h = h as usize;
+        let size_changed = RIGHT_PANE_LAST_WIDTH.load(std::sync::atomic::Ordering::Relaxed)
+            != cur_w
+            || RIGHT_PANE_LAST_HEIGHT.load(std::sync::atomic::Ordering::Relaxed) != cur_h;
+
+        let dirty = RIGHT_PANE_DIRTY.load(std::sync::atomic::Ordering::Relaxed);
+        if !dirty && !flashing && !size_changed {
+            return;
+        }
+        RIGHT_PANE_LAST_WIDTH.store(cur_w, std::sync::atomic::Ordering::Relaxed);
+        RIGHT_PANE_LAST_HEIGHT.store(cur_h, std::sync::atomic::Ordering::Relaxed);
+        if !flashing {
+            RIGHT_PANE_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let div_color = "\x1b[38;2;60;60;70m";
+        let hdiv_color = "\x1b[38;2;50;50;60m";
+        let path_color = "\x1b[38;2;140;180;230m";
+        let path_bg = "\x1b[48;2;28;30;38m";
+        let reset = "\x1b[0m";
+        let content_color = "\x1b[38;2;200;202;210m";
+
+        let full_h = scroll_end;
+
+        let slots = pane_slots().lock().unwrap();
+        let active_slots: Vec<&PaneSlot> = slots.iter().filter(|s| !s.path.is_empty()).collect();
+
+        let mut seq = String::new();
+        seq.push_str("\x1b7\x1b[?69l\x1b[r\x1b[s");
+
+        if active_slots.len() <= 1 {
+            let path = if active_slots.len() == 1 {
+                active_slots[0].path.clone()
+            } else {
+                right_pane_path().lock().unwrap().clone()
+            };
+            let lines = if active_slots.len() == 1 {
+                active_slots[0].lines.clone()
+            } else {
+                Vec::new()
+            };
+            let lang = lang_from_path(&path);
+
+            let content_rows = full_h.saturating_sub(2);
+            let total_lines = lines.len();
+
+            let scroll = right_pane_scroll_offset();
+            let max_scroll = total_lines.saturating_sub(content_rows);
+            let effective_scroll = scroll.min(max_scroll);
+
+            let visible_lines: Vec<&PaneLine> = if total_lines > content_rows {
+                let end = total_lines - effective_scroll;
+                let start = end.saturating_sub(content_rows);
+                lines[start..end].iter().collect()
+            } else {
+                lines.iter().collect()
+            };
+
+            let scrollbar_col = right_start_col + right_width - 1;
+            let scrollbar_color = "\x1b[38;2;80;80;90m";
+            let scrollbar_thumb = "\x1b[38;2;140;140;155m";
+            let show_scrollbar = total_lines > content_rows;
+            let can_scroll_up = effective_scroll < max_scroll;
+            let can_scroll_down = effective_scroll > 0;
+            let blink_on = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() % 2 == 0)
+                .unwrap_or(false);
+
+            for row in 1..=full_h {
+                seq.push_str(&format!("\x1b[{};{}H", row, div_col));
+                if let Some(ref fb) = flash_bg {
+                    seq.push_str(&format!("{}{}│{}{}", fb, div_color, reset, fb.as_str()));
+                } else {
+                    seq.push_str(&format!("{}│{}", div_color, reset));
+                }
+
+                seq.push_str(&format!("\x1b[{};{}H", row, right_start_col));
+                seq.push_str("\x1b[K");
+
+                if row == full_h.saturating_sub(1) && full_h > 1 {
+                    let sep_color = "\x1b[38;2;50;52;62m";
+                    let sep_bg = "\x1b[48;2;28;30;38m";
+                    let sep_str = "─".repeat(right_width);
+                    seq.push_str(&format!("{}{}{}{}", sep_bg, sep_color, sep_str, reset));
+                } else if row == full_h {
+                    let op = right_pane_op().lock().unwrap().clone();
+                    let op_color = "\x1b[38;2;255;206;71m";
+                    let op_prefix_visible = if op.is_empty() {
+                        0
+                    } else {
+                        op.chars().count() + 1
+                    };
+                    let path_visible = path.chars().count();
+                    let total_visible = op_prefix_visible + path_visible;
+                    let path_truncated: String = if total_visible > right_width {
+                        let avail = right_width.saturating_sub(op_prefix_visible);
+                        let chars: Vec<char> = path.chars().collect();
+                        chars[..avail].iter().collect()
+                    } else {
+                        path.clone()
+                    };
+                    let path_colored = color_path_segments(&path_truncated);
+                    let pad = " ".repeat(
+                        right_width
+                            .saturating_sub(op_prefix_visible + path_truncated.chars().count()),
+                    );
+                    if let Some(ref fb) = flash_bg {
+                        if op.is_empty() {
+                            seq.push_str(&format!(
+                                "{}{}{}{}{}{}",
+                                fb,
+                                path_colored,
+                                pad,
+                                reset,
+                                fb.as_str(),
+                                ""
+                            ));
+                        } else {
+                            seq.push_str(&format!(
+                                "{}{}{}{} {}{}{}{}{}",
+                                fb,
+                                op_color,
+                                op,
+                                reset,
+                                fb,
+                                path_colored,
+                                pad,
+                                reset,
+                                fb.as_str()
+                            ));
+                        }
+                    } else if op.is_empty() {
+                        seq.push_str(&format!("{}{}{}{}", path_bg, path_colored, pad, reset));
+                    } else {
+                        seq.push_str(&format!(
+                            "{}{}{}{} {}{}{}{}",
+                            path_bg, op_color, op, reset, path_colored, pad, reset, ""
+                        ));
+                    }
+                } else {
+                    let line_idx = row - 1;
+                    let content_w = if show_scrollbar {
+                        right_width.saturating_sub(1)
+                    } else {
+                        right_width
+                    };
+
+                    if line_idx < visible_lines.len() {
+                        let arrow = if blink_on && line_idx == 0 && can_scroll_up {
+                            Some("↑")
+                        } else if blink_on && line_idx == visible_lines.len() - 1 && can_scroll_down
+                        {
+                            Some("↓")
+                        } else {
+                            None
+                        };
+                        let rendered = render_pane_line_with_arrow(
+                            visible_lines[line_idx],
+                            lang,
+                            content_w,
+                            arrow,
+                        );
+                        if let Some(ref fb) = flash_bg {
+                            seq.push_str(&format!("{}{}{}", fb, rendered, reset));
+                        } else {
+                            seq.push_str(&rendered);
+                        }
+                    } else {
+                        let gutter_width = 6;
+                        let line_num_color = "\x1b[38;2;90;90;100m";
+                        let sep_color = "\x1b[38;2;60;62;72m";
+                        let gutter_bg = "\x1b[48;2;28;30;38m";
+                        let fg_reset = "\x1b[39m";
+                        let empty_num = format!("{:>4}", "");
+                        let code_w = content_w.saturating_sub(gutter_width);
+                        if let Some(ref fb) = flash_bg {
+                            seq.push_str(&format!(
+                                "{}{}{}{}{}│{}{}{}{}",
+                                fb,
+                                gutter_bg,
+                                line_num_color,
+                                empty_num,
+                                fg_reset,
+                                sep_color,
+                                gutter_bg,
+                                " ".repeat(code_w),
+                                reset
+                            ));
+                        } else {
+                            seq.push_str(&format!(
+                                "{}{}{}{}│{}{}{}{}",
+                                gutter_bg,
+                                line_num_color,
+                                empty_num,
+                                fg_reset,
+                                sep_color,
+                                gutter_bg,
+                                " ".repeat(code_w),
+                                reset
+                            ));
+                        }
+                    }
+                    if show_scrollbar {
+                        seq.push_str(&format!("\x1b[{};{}H", row, scrollbar_col));
+                        let thumb_row =
+                            scrollbar_thumb_row(row, content_rows, total_lines, effective_scroll);
+                        if thumb_row {
+                            seq.push_str(&format!("{}█{}", scrollbar_thumb, reset));
+                        } else {
+                            seq.push_str(&format!("{}░{}", scrollbar_color, reset));
+                        }
+                    }
+                }
+            }
+        } else {
+            let n = active_slots.len();
+            let section_height = full_h / n;
+            let remainder = full_h % n;
+
+            let mut row_start = 1usize;
+            for (i, slot) in active_slots.iter().enumerate() {
+                let this_height = section_height + if i < remainder { 1 } else { 0 };
+                if this_height == 0 {
+                    continue;
+                }
+                let row_end = row_start + this_height;
+                let content_rows = this_height.saturating_sub(2);
+                let lang = lang_from_path(&slot.path);
+
+                let visible_lines: Vec<&PaneLine> = if slot.lines.len() > content_rows {
+                    slot.lines[slot.lines.len() - content_rows..]
+                        .iter()
+                        .collect()
+                } else {
+                    slot.lines.iter().collect()
+                };
+
+                for row in row_start..row_end {
+                    seq.push_str(&format!("\x1b[{};{}H", row, div_col));
+                    if let Some(ref fb) = flash_bg {
+                        seq.push_str(&format!("{}{}│{}{}", fb, div_color, reset, fb.as_str()));
+                    } else {
+                        seq.push_str(&format!("{}│{}", div_color, reset));
+                    }
+
+                    seq.push_str(&format!("\x1b[{};{}H", row, right_start_col));
+                    seq.push_str("\x1b[K");
+
+                    if row == row_end.saturating_sub(1) && row_end > row_start + 1 {
+                        let sep_color = "\x1b[38;2;50;52;62m";
+                        let sep_bg = "\x1b[48;2;28;30;38m";
+                        let sep_str = "─".repeat(right_width);
+                        seq.push_str(&format!("{}{}{}{}", sep_bg, sep_color, sep_str, reset));
+                    } else if row == row_end - 1 {
+                        let op = &slot.op;
+                        let op_color = "\x1b[38;2;255;206;71m";
+                        let op_prefix_visible = if op.is_empty() {
+                            0
+                        } else {
+                            op.chars().count() + 1
+                        };
+                        let total_visible = op_prefix_visible + slot.path.chars().count();
+                        let path_truncated: String = if total_visible > right_width {
+                            let avail = right_width.saturating_sub(op_prefix_visible);
+                            let chars: Vec<char> = slot.path.chars().collect();
+                            chars[..avail].iter().collect()
+                        } else {
+                            slot.path.clone()
+                        };
+                        let path_colored = color_path_segments(&path_truncated);
+                        let pad = " "
+                            .repeat(right_width.saturating_sub(
+                                op_prefix_visible + path_truncated.chars().count(),
+                            ));
+                        if let Some(ref fb) = flash_bg {
+                            if op.is_empty() {
+                                seq.push_str(&format!(
+                                    "{}{}{}{}{}{}",
+                                    fb,
+                                    path_colored,
+                                    pad,
+                                    reset,
+                                    fb.as_str(),
+                                    ""
+                                ));
+                            } else {
+                                seq.push_str(&format!(
+                                    "{}{}{}{} {}{}{}{}{}",
+                                    fb,
+                                    op_color,
+                                    op,
+                                    reset,
+                                    fb,
+                                    path_colored,
+                                    pad,
+                                    reset,
+                                    fb.as_str()
+                                ));
+                            }
+                        } else if op.is_empty() {
+                            seq.push_str(&format!("{}{}{}{}", path_bg, path_colored, pad, reset));
+                        } else {
+                            seq.push_str(&format!(
+                                "{}{}{}{} {}{}{}{}",
+                                path_bg, op_color, op, reset, path_colored, pad, reset, ""
+                            ));
+                        }
+                    } else {
+                        let line_idx = row - row_start;
+                        if line_idx < visible_lines.len() {
+                            let rendered =
+                                render_pane_line(visible_lines[line_idx], lang, right_width);
+                            if let Some(ref fb) = flash_bg {
+                                seq.push_str(&format!("{}{}{}", fb, rendered, reset));
+                            } else {
+                                seq.push_str(&rendered);
+                            }
+                        } else {
+                            let gutter_width = 6;
+                            let line_num_color = "\x1b[38;2;90;90;100m";
+                            let sep_color = "\x1b[38;2;60;62;72m";
+                            let gutter_bg = "\x1b[48;2;28;30;38m";
+                            let fg_reset = "\x1b[39m";
+                            let empty_num = format!("{:>4}", "");
+                            let code_w = right_width.saturating_sub(gutter_width);
+                            if let Some(ref fb) = flash_bg {
+                                seq.push_str(&format!(
+                                    "{}{}{}{}{}│{}{}{}{}",
+                                    fb,
+                                    gutter_bg,
+                                    line_num_color,
+                                    empty_num,
+                                    fg_reset,
+                                    sep_color,
+                                    gutter_bg,
+                                    " ".repeat(code_w),
+                                    reset
+                                ));
+                            } else {
+                                seq.push_str(&format!(
+                                    "{}{}{}{}│{}{}{}{}",
+                                    gutter_bg,
+                                    line_num_color,
+                                    empty_num,
+                                    fg_reset,
+                                    sep_color,
+                                    gutter_bg,
+                                    " ".repeat(code_w),
+                                    reset
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if i + 1 < n && row_end <= full_h {
+                    for col in right_start_col..=(right_start_col + right_width - 1) {
+                        seq.push_str(&format!(
+                            "\x1b[{};{}H{}─{}",
+                            row_end, col, hdiv_color, reset
+                        ));
+                    }
+                }
+
+                row_start = row_end;
+            }
+        }
+
+        let se = stored_scroll_end();
+        let top_end = left_top_end();
+        let input_col = INPUT_CURSOR_COL.load(std::sync::atomic::Ordering::Relaxed);
+        let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+        let h = STORED_TERM_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        let input_row = h.saturating_sub(3 + wrap);
+        seq.push_str(&format!(
+            "\x1b8\x1b[?69h\x1b[1;{}r\x1b[1;{}s\x1b[{};{}H",
+            top_end.max(1),
+            left_width,
+            input_row.max(1),
+            input_col.max(1)
+        ));
+        {
+            let _guard = STDOUT_LOCK.lock().unwrap();
+            let _ = std::io::stdout().write_all(seq.as_bytes());
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+fn lang_from_path(path: &str) -> &str {
+    let ext = path.rsplit('.').next().unwrap_or("");
+    match ext.to_lowercase().as_str() {
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" => "cpp",
+        "rs" => "rust",
+        "go" => "go",
+        "java" => "java",
+        "js" | "mjs" | "cjs" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "py" => "python",
+        "json" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "sh" | "bash" | "zsh" => "bash",
+        "sql" => "sql",
+        "xml" | "html" | "htm" | "svg" => "xml",
+        "css" => "css",
+        "md" => "markdown",
+        _ => "",
+    }
+}
+
+fn color_code_line(line: &str, lang: &str) -> String {
+    match lang {
+        "c" | "cpp" | "rust" | "go" | "java" | "javascript" | "js" | "typescript" | "ts"
+        | "python" | "py" | "bash" | "sh" | "shell" | "zsh" | "sql" => color_c_line(line),
+        "json" => color_json_line(line),
+        "yaml" | "yml" => color_yaml_line(line),
+        "toml" => color_toml_line(line),
+        _ => color_c_line(line),
+    }
+}
+
+fn color_yaml_line(line: &str) -> String {
+    let reset = "\x1b[0m";
+    let key_color = "\x1b[38;2;120;170;230m";
+    let str_color = "\x1b[38;2;200;180;120m";
+    let num_color = "\x1b[38;2;220;180;120m";
+    let comment_color = "\x1b[38;2;100;110;120m\x1b[3m";
+    let bool_color = "\x1b[38;2;180;140;220m";
+    let default_color = "\x1b[38;2;180;200;140m";
+
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return format!("{}{}{}", comment_color, line, reset);
+    }
+    if trimmed.is_empty() {
+        return line.to_string();
+    }
+
+    if let Some(colon_pos) = line.find(':') {
+        let indent = &line[..line.len() - trimmed.len()];
+        let key_part = &line[indent.len()..colon_pos];
+        let rest = &line[colon_pos..];
+        if let Some(value_start) = rest[1..].find(|c: char| !c.is_whitespace()) {
+            let value = &rest[1 + value_start..];
+            let colored_value = if value.starts_with('"') || value.starts_with('\'') {
+                format!("{}{}{}", str_color, value, reset)
+            } else if value == "true" || value == "false" || value == "null" {
+                format!("{}{}{}", bool_color, value, reset)
+            } else if value.parse::<f64>().is_ok() {
+                format!("{}{}{}", num_color, value, reset)
+            } else {
+                format!("{}{}{}", default_color, value, reset)
+            };
+            return format!(
+                "{}{}{}:{} {}",
+                indent, key_color, key_part, reset, colored_value
+            );
+        }
+        return format!("{}{}{}:{}", indent, key_color, key_part, reset);
+    }
+    format!("{}{}{}", default_color, line, reset)
+}
+
+fn color_toml_line(line: &str) -> String {
+    let reset = "\x1b[0m";
+    let key_color = "\x1b[38;2;120;170;230m";
+    let str_color = "\x1b[38;2;200;180;120m";
+    let num_color = "\x1b[38;2;220;180;120m";
+    let comment_color = "\x1b[38;2;100;110;120m\x1b[3m";
+    let section_color = "\x1b[38;2;180;140;220m";
+    let bool_color = "\x1b[38;2;180;140;220m";
+    let default_color = "\x1b[38;2;180;200;140m";
+
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return format!("{}{}{}", comment_color, line, reset);
+    }
+    if trimmed.starts_with('[') {
+        return format!("{}{}{}", section_color, line, reset);
+    }
+    if trimmed.is_empty() {
+        return line.to_string();
+    }
+
+    if let Some(eq_pos) = line.find('=') {
+        let indent = &line[..line.len() - trimmed.len()];
+        let key_part = &line[indent.len()..eq_pos].trim_end();
+        let value = line[eq_pos + 1..].trim();
+        let colored_value = if value.starts_with('"') || value.starts_with('\'') {
+            format!("{}{}{}", str_color, value, reset)
+        } else if value == "true" || value == "false" {
+            format!("{}{}{}", bool_color, value, reset)
+        } else if value.parse::<f64>().is_ok() {
+            format!("{}{}{}", num_color, value, reset)
+        } else {
+            format!("{}{}{}", default_color, value, reset)
+        };
+        return format!("{}{}{} = {}", indent, key_color, key_part, colored_value);
+    }
+    format!("{}{}{}", default_color, line, reset)
+}
+
+fn truncate_or_pad(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > width {
+        chars[..width].iter().collect()
+    } else {
+        let pad = " ".repeat(width - chars.len());
+        format!("{}{}", text, pad)
+    }
+}
+
+fn color_and_truncate(line: &str, lang: &str, width: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let truncated: String = if chars.len() > width {
+        chars[..width].iter().collect()
+    } else {
+        line.to_string()
+    };
+    let colored = color_code_line(&truncated, lang);
+    if chars.len() < width {
+        let pad = " ".repeat(width - chars.len());
+        format!("{}{}", colored, pad)
+    } else {
+        colored
+    }
+}
+
+fn render_pane_line(pane_line: &PaneLine, lang: &str, content_width: usize) -> String {
+    render_pane_line_with_arrow(pane_line, lang, content_width, None)
+}
+
+fn render_pane_line_with_arrow(
+    pane_line: &PaneLine,
+    lang: &str,
+    content_width: usize,
+    arrow: Option<&str>,
+) -> String {
+    let reset = "\x1b[0m";
+    let fg_reset = "\x1b[39m";
+    let line_num_color = "\x1b[38;2;90;90;100m";
+    let arrow_color = "\x1b[38;2;255;206;71m";
+    let sep_color = "\x1b[38;2;60;62;72m";
+    let added_bg = "\x1b[48;2;30;45;35m";
+    let removed_bg = "\x1b[48;2;50;30;32m";
+    let gutter_bg = "\x1b[48;2;28;30;38m";
+    let arrow_bg = "\x1b[48;2;60;50;25m";
+
+    let (num_bg, num_str) = if let Some(a) = arrow {
+        (arrow_bg, format!("{}{:>4}{}", arrow_color, a, fg_reset))
+    } else {
+        (gutter_bg, format!("{:>4}", pane_line.line_num))
+    };
+    let gutter_width = 6;
+
+    let (bg, sign) = match pane_line.kind {
+        LineKind::Added => (added_bg, "+"),
+        LineKind::Removed => (removed_bg, "-"),
+        LineKind::Context => (gutter_bg, " "),
+    };
+
+    let code_width = content_width.saturating_sub(gutter_width);
+    let chars: Vec<char> = pane_line.text.chars().collect();
+    let truncated: String = if chars.len() > code_width {
+        chars[..code_width].iter().collect()
+    } else {
+        pane_line.text.clone()
+    };
+    let colored = color_code_line(&truncated, lang);
+    let code_pad = " ".repeat(code_width.saturating_sub(chars.len()));
+
+    let gutter = format!(
+        "{}{}{}{}│{}",
+        num_bg, line_num_color, num_str, fg_reset, sep_color
+    );
+    let colored_preserved = colored.replace("\x1b[0m", fg_reset);
+    let code = format!("{}{}{}{}{}", bg, sign, colored_preserved, code_pad, reset);
+
+    format!("{}{}", gutter, code)
+}
+
 pub fn position_cursor_for_response() {
     let mut stdout = std::io::stdout();
     if !stdout.is_terminal() {
         return;
     }
-    if let Some((h, _)) = Term::stdout().size_checked() {
-        if h < 8 {
-            return;
-        }
-        let h = u16::max(h, 8);
-        let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed) as u16;
-        let queued = queued_message_count() as u16;
-        let scroll_end = h.saturating_sub(7 + wrap + queued);
-        if scroll_end >= 1 {
-            print!("\x1b[{};1H", scroll_end);
-            let _ = stdout.flush();
-        }
+    let top_end = left_top_end();
+    let left_width = left_pane_width();
+    if top_end >= 1 {
+        let _guard = STDOUT_LOCK.lock().unwrap();
+        let _ = write!(
+            stdout,
+            "\x1b[?69h\x1b[1;{}r\x1b[1;{}s\x1b[{};1H",
+            top_end, left_width, top_end
+        );
+        let _ = stdout.flush();
     }
 }
 
 pub fn setup_context_bar() {
     let mut stdout = std::io::stdout();
-    if !stdout.is_terminal() {
+    let is_tty = stdout.is_terminal() || std::io::stderr().is_terminal();
+    if !is_tty {
         return;
     }
-    if let Some((h, _w)) = Term::stdout().size_checked() {
-        if h < 8 {
-            return;
-        }
-        let h = u16::max(h, 8);
-        let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-        let queued = queued_message_count();
-        let scroll_end = (h as usize).saturating_sub(7 + wrap + queued);
-        print!("\x1b[1;{}r", scroll_end.max(1));
-        clear_bottom_bar(h);
-        let _ = stdout.flush();
+    let (h, w) = Term::stdout()
+        .size_checked()
+        .or_else(|| {
+            if std::io::stderr().is_terminal() {
+                Term::stderr().size_checked()
+            } else {
+                None
+            }
+        })
+        .unwrap_or((24, 80));
+    let h = u16::max(h, 8);
+    let w = u16::max(w, 20);
+    let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let queued = queued_message_count();
+    let scroll_end = (h as usize).saturating_sub(7 + wrap + queued);
+    let left_width = ((w as usize) - 1) / 2;
+    STORED_TERM_WIDTH.store(w as usize, std::sync::atomic::Ordering::Relaxed);
+    STORED_TERM_HEIGHT.store(h as usize, std::sync::atomic::Ordering::Relaxed);
+    STORED_SCROLL_END.store(scroll_end.max(1), std::sync::atomic::Ordering::Relaxed);
+    let top_end = left_top_end();
+    {
+        let _guard = STDOUT_LOCK.lock().unwrap();
+        let mut s = std::io::stdout();
+        let _ = write!(
+            s,
+            "\x1b[?69h\x1b[1;{}r\x1b[1;{}s",
+            top_end.max(1),
+            left_width
+        );
+        let _ = write!(s, "\x1b[{};1H", top_end.max(1));
+        let _ = s.flush();
     }
+    clear_bottom_bar(h);
+    LEFT_BOTTOM_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn handle_resize() {
@@ -3491,13 +5149,17 @@ pub fn handle_resize() {
             return;
         }
         let h = u16::max(h, 8);
-        let w = u16::max(w, 1);
+        let w = u16::max(w, 20);
+        let left_width = ((w as usize) - 1) / 2;
         INPUT_WRAP_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
         PREV_QUEUED_COUNT.store(queued_message_count(), std::sync::atomic::Ordering::Relaxed);
+        STORED_TERM_WIDTH.store(w as usize, std::sync::atomic::Ordering::Relaxed);
 
         let mut seq = String::new();
         seq.push_str("\x1b7");
+        seq.push_str("\x1b[?69h");
         seq.push_str("\x1b[r");
+        seq.push_str("\x1b[s");
         seq.push_str("\x1b[?25l");
         for r in 1..=h {
             seq.push_str(&format!("\x1b[{};1H\x1b[2K", r));
@@ -3505,11 +5167,22 @@ pub fn handle_resize() {
         let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
         let queued = queued_message_count();
         let scroll_end = (h as usize).saturating_sub(7 + wrap + queued);
-        seq.push_str(&format!("\x1b[1;{}r", scroll_end.max(1)));
+        STORED_SCROLL_END.store(scroll_end.max(1), std::sync::atomic::Ordering::Relaxed);
+        let top_end = left_top_end();
+        seq.push_str(&format!("\x1b[1;{}r", top_end.max(1)));
         seq.push_str("\x1b8");
+        seq.push_str("\x1b[?69h");
+        seq.push_str("\x1b7");
+        seq.push_str(&format!("\x1b[1;{}r\x1b[1;{}s", top_end.max(1), left_width));
+        seq.push_str(&format!("\x1b[{};1H", top_end.max(1)));
         seq.push_str("\x1b[?25h");
-        print!("{}", seq);
-        let _ = stdout.flush();
+        {
+            let _guard = STDOUT_LOCK.lock().unwrap();
+            let _ = std::io::stdout().write_all(seq.as_bytes());
+            let _ = std::io::stdout().flush();
+        }
+        mark_right_pane_dirty();
+        LEFT_BOTTOM_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -3542,7 +5215,9 @@ fn clear_bottom_bar(h: u16) {
             clear_seq.push_str(&format!("\x1b[{};1H\x1b[2K", r));
         }
     }
-    print!("{}", clear_seq);
+    let _guard = STDOUT_LOCK.lock().unwrap();
+    let _ = std::io::stdout().write_all(clear_seq.as_bytes());
+    let _ = std::io::stdout().flush();
 }
 
 pub fn render_context_bar(
@@ -3581,13 +5256,36 @@ pub fn render_context_bar(
             (String::new(), 0)
         };
 
-        let branch_text = std::process::Command::new("git")
-            .args(["branch", "--show-current"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let branch_text = {
+            static BRANCH_CACHE: std::sync::OnceLock<
+                std::sync::Mutex<(String, std::time::Instant)>,
+            > = std::sync::OnceLock::new();
+            let cache = BRANCH_CACHE.get_or_init(|| {
+                std::sync::Mutex::new((
+                    String::new(),
+                    std::time::Instant::now() - std::time::Duration::from_secs(10),
+                ))
+            });
+            let mut guard = cache.lock().unwrap();
+            if guard.1.elapsed() < std::time::Duration::from_secs(2) {
+                if guard.0.is_empty() {
+                    None
+                } else {
+                    Some(guard.0.clone())
+                }
+            } else {
+                let result = std::process::Command::new("git")
+                    .args(["branch", "--show-current"])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                guard.0 = result.clone().unwrap_or_default();
+                guard.1 = std::time::Instant::now();
+                result
+            }
+        };
         let branch_part = if let Some(branch) = &branch_text {
             let text = format!("⎇ {}", branch);
             let styled = console::style(&text).true_color(84, 129, 153);
@@ -3627,7 +5325,8 @@ pub fn render_context_bar(
             + branch_part.1
             + if branch_part.1 > 0 { sep_len } else { 0 }
             + subagent_part.1;
-        let width = usize::from(w);
+        let left_width = (usize::from(w) - 1) / 2;
+        let width = left_width;
         let total_visible = left_visible
             + right_visible
             + if runtime_visible > 0 { sep_len } else { 0 }
@@ -3662,18 +5361,26 @@ pub fn render_context_bar(
             let text = format!("⏱ {} {} ", frame, format_runtime(rs.elapsed()));
             let hue = ((elapsed_ms / 8) as u32) % 360;
             let (r, g, b) = hsl_to_rgb(hue, 70, 60);
-            console::style(&text)
-                .true_color(r, g, b)
-                .to_string()
-                .replace("\x1b[0m", &format!("\x1b[0m{}", bg))
+            format!(
+                "{}{}",
+                bg,
+                console::style(&text)
+                    .true_color(r, g, b)
+                    .to_string()
+                    .replace("\x1b[0m", &format!("\x1b[0m{}", bg))
+            )
         } else if let Some(dur) = last_response_duration {
             let text = format!("✓ {} ", format_runtime(dur));
-            console::style(&text)
-                .true_color(120, 200, 120)
-                .to_string()
-                .replace("\x1b[0m", &format!("\x1b[0m{}", bg))
+            format!(
+                "{}{}",
+                bg,
+                console::style(&text)
+                    .true_color(120, 200, 120)
+                    .to_string()
+                    .replace("\x1b[0m", &format!("\x1b[0m{}", bg))
+            )
         } else {
-            String::new()
+            format!("{}{}", bg, " ".repeat(width))
         };
         let timer_visible = if let Some(rs) = response_started {
             const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -3708,10 +5415,10 @@ pub fn render_context_bar(
                 .to_string()
                 .replace("\x1b[0m", &format!("\x1b[0m{}", bg))
         } else {
-            format!("{}{}{}", fg, prev_truncated, reset)
+            format!("{}{}{}{}", bg, fg, prev_truncated, reset)
         };
         let prev_visible = timer_visible + prev_prefix_len + prev_truncated.chars().count();
-        let prev_pad = " ".repeat(width.saturating_sub(prev_visible));
+        let prev_pad = format!("{}{}", bg, " ".repeat(width.saturating_sub(prev_visible)));
         let prev_line = format!(
             "{}{}{}{}{}",
             timer_str, prev_prefix, prev_text_styled, prev_pad, reset
@@ -3844,18 +5551,36 @@ pub fn render_context_bar(
 
         let input_row = input_row_val;
 
+        let right_width = usize::from(w) - left_width - 1;
+        let toolbar_bg = "\x1b[48;2;28;30;38m";
+        let div_fg = "\x1b[38;2;60;60;70m";
+        let right_pad = format!("{}{}", toolbar_bg, " ".repeat(right_width));
+
         let mut output = String::from("\x1b7");
         for (r, content) in &rows {
             output.push_str(&format!("\x1b[{};1H\x1b[2K{}", r, content));
+            output.push_str(&format!(
+                "\x1b[{};{}H{}│{}{}",
+                r,
+                left_width + 1,
+                div_fg,
+                reset,
+                right_pad
+            ));
+            output.push_str(reset);
         }
+        let se = stored_scroll_end();
         if response_started.is_some() {
-            output.push_str("\x1b8");
+            output.push_str(&format!("\x1b8"));
         } else {
             let col = INPUT_CURSOR_COL.load(std::sync::atomic::Ordering::Relaxed);
             output.push_str(&format!("\x1b8\x1b[{};{}H\x1b[1 q", input_row, col));
         }
-        print!("{}", output);
-        let _ = stdout.flush();
+        {
+            let _guard = STDOUT_LOCK.lock().unwrap();
+            let _ = std::io::stdout().write_all(output.as_bytes());
+            let _ = std::io::stdout().flush();
+        }
     }
 }
 
@@ -3948,7 +5673,7 @@ pub fn render_input_line(
         let prompt = format!("{}\x1b[38;2;255;206;71m›{} ", bg, bg);
         let queue_tag_visible: usize = 0;
         let queue_tag = String::new();
-        let width = usize::from(w);
+        let width = (usize::from(w) - 1) / 2;
 
         let prefix_visible = 2 + queue_tag_visible;
         let buffer_chars: Vec<char> = buffer.chars().collect();
@@ -3969,7 +5694,14 @@ pub fn render_input_line(
             INPUT_WRAP_ROWS.store(extra_rows, std::sync::atomic::Ordering::Relaxed);
             PREV_QUEUED_COUNT.store(cur_queued, std::sync::atomic::Ordering::Relaxed);
             let scroll_end = (h as usize).saturating_sub(7 + extra_rows + cur_queued);
-            print!("\x1b[1;{}r", scroll_end.max(1));
+            STORED_SCROLL_END.store(scroll_end.max(1), std::sync::atomic::Ordering::Relaxed);
+            let top_end = left_top_end();
+            let left_w = ((w as usize) - 1) / 2;
+            print!(
+                "\x1b7\x1b[?69h\x1b[1;{}r\x1b[1;{}s\x1b8",
+                top_end.max(1),
+                left_w
+            );
             for i in 0..(extra_rows.max(prev_wrap)) {
                 let r = h - 4 - i as u16;
                 if r >= 1 {
@@ -3997,6 +5729,10 @@ pub fn render_input_line(
         }
 
         let mut output = String::new();
+        let right_width = (usize::from(w) - 1) / 2;
+        let toolbar_bg = "\x1b[48;2;28;30;38m";
+        let div_fg = "\x1b[38;2;60;60;70m";
+        let right_pad = format!("{}{}", toolbar_bg, " ".repeat(right_width));
         for (i, chunk) in render_rows.iter().enumerate() {
             let r = input_top_row + i as u16;
             output.push_str(&format!("\x1b[{};1H\x1b[2K", r));
@@ -4012,6 +5748,15 @@ pub fn render_input_line(
             };
             let pad = " ".repeat(width.saturating_sub(line_visible));
             output.push_str(&format!("{}{}{}", padded_chunk, pad, reset));
+            output.push_str(&format!(
+                "\x1b[{};{}H{}│{}{}{}",
+                r,
+                width + 1,
+                div_fg,
+                reset,
+                right_pad,
+                reset
+            ));
         }
 
         let cursor_abs = prefix_visible + cursor;
@@ -4084,8 +5829,12 @@ pub fn teardown_context_bar() {
                 clear_seq.push_str(&format!("\x1b[{};1H\x1b[2K", r));
             }
         }
-        let _ = writeln!(stdout, "{}\x1b[0 q", clear_seq);
-        let _ = stdout.flush();
+        clear_seq.push_str("\x1b[0 q\n");
+        {
+            let _guard = STDOUT_LOCK.lock().unwrap();
+            let _ = std::io::stdout().write_all(clear_seq.as_bytes());
+            let _ = std::io::stdout().flush();
+        }
     }
 }
 

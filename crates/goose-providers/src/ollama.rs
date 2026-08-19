@@ -419,6 +419,21 @@ impl Provider for OllamaProvider {
             &ImageFormat::OpenAi,
             true,
         )?;
+        if model_config.model_name.contains("gpt-oss") && !tools.is_empty() {
+            if let Some(messages_arr) = payload.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+                let reminder = format!(
+                    "IMPORTANT: When calling any tool function, you MUST use the exact full function name as listed in the tools. Never abbreviate, shorten, or simplify tool names. Available tool names: {}",
+                    tool_names.join(", ")
+                );
+                if let Some(first) = messages_arr.first_mut() {
+                    if let Some(content) = first.get_mut("content").and_then(|c| c.as_str()) {
+                        let new_content = format!("{}\n\n{}", content, reminder);
+                        first["content"] = serde_json::Value::String(new_content);
+                    }
+                }
+            }
+        }
         apply_ollama_options(&mut payload, &self.options, model_config);
         let mut log = start_log(model_config, &payload)?;
 

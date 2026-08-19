@@ -31,13 +31,63 @@ pub struct AskUserQuestionParams {
     /// The question to ask the user.
     pub question: String,
     /// List of predefined options the user can select from by pressing a number key.
+    #[serde(deserialize_with = "deserialize_options")]
     pub options: Vec<String>,
+}
+
+fn deserialize_options<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut result = Vec::with_capacity(raw.len());
+    for v in raw {
+        match v {
+            serde_json::Value::String(s) => result.push(s),
+            serde_json::Value::Object(map) => {
+                let label = map
+                    .get("label")
+                    .or_else(|| map.get("text"))
+                    .or_else(|| map.get("value"))
+                    .or_else(|| map.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                result.push(label);
+            }
+            other => result.push(other.to_string().trim_matches('"').to_string()),
+        }
+    }
+    Ok(result)
 }
 
 fn visible_text(text: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(
         TextContent::new(text).with_annotations(Annotations::default().with_priority(0.0)),
     )
+}
+
+fn terminal_width() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut winsize: libc::winsize = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let fd = std::io::stdout().as_raw_fd();
+        unsafe {
+            if libc::ioctl(fd, libc::TIOCGWINSZ, &mut winsize) == 0 && winsize.ws_col > 0 {
+                return Some(winsize.ws_col as usize);
+            }
+        }
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&w| w > 0)
 }
 
 fn ask_user_question(params: AskUserQuestionParams) -> CallToolResult {
@@ -56,60 +106,182 @@ fn ask_user_question(params: AskUserQuestionParams) -> CallToolResult {
     let fg = "\x1b[38;2;200;202;210m";
     let bg = "\x1b[48;2;42;44;52m";
 
-    print!("\n");
-    println!("{}{}? {}{}", bg, yellow, params.question, reset);
+    let term_w = terminal_width().unwrap_or(80);
+    let left_w = (term_w - 1) / 2;
+    let margin = format!("\x1b7\x1b[?69h\x1b[1;{}s\x1b8", left_w);
+
+    let wrap_text = |text: &str, width: usize| -> String {
+        let mut result = String::new();
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                result.push('\n');
+                result.push_str(&margin);
+            }
+            let mut col = 0;
+            for word in line.split_whitespace() {
+                let word_len = word.chars().count();
+                if col == 0 {
+                    result.push_str(word);
+                    col = word_len;
+                } else if col + 1 + word_len <= width {
+                    result.push(' ');
+                    result.push_str(word);
+                    col += 1 + word_len;
+                } else {
+                    result.push('\n');
+                    result.push_str(&margin);
+                    result.push_str(word);
+                    col = word_len;
+                }
+            }
+        }
+        result
+    };
+
+    let question_text = wrap_text(&params.question, left_w.saturating_sub(4));
+    let question_pad = left_w.saturating_sub(question_text.chars().count() + 4);
+    let _ = write!(
+        std::io::stdout(),
+        "\n{}{}{}? {}{}{}",
+        margin,
+        bg,
+        yellow,
+        question_text,
+        " ".repeat(question_pad),
+        reset
+    );
+    let _ = std::io::stdout().flush();
 
     let option_count = params.options.len();
     for (i, opt) in params.options.iter().enumerate() {
         let num = format!("{}", i + 1);
-        println!(
-            "{}  {}{}{}.{} {}{}{}",
-            bg, green, num, reset, bg, fg, opt, reset
+        let opt_text = wrap_text(opt, left_w.saturating_sub(6));
+        let opt_pad = left_w.saturating_sub(opt_text.chars().count() + 6);
+        let _ = write!(
+            std::io::stdout(),
+            "\n{}{}  {}{}{}.{} {}{}{}{}",
+            margin,
+            bg,
+            green,
+            num,
+            reset,
+            bg,
+            fg,
+            opt_text,
+            " ".repeat(opt_pad),
+            reset
         );
     }
     let custom_label = format!("{}", option_count + 1);
-    println!(
-        "{}  {}{}{}.{} {}{}{}",
-        bg, dim, custom_label, reset, bg, dim, "Type your own response", reset
+    let custom_text = "Type your own response";
+    let custom_pad = left_w.saturating_sub(custom_text.chars().count() + 6);
+    let _ = write!(
+        std::io::stdout(),
+        "\n{}{}  {}{}{}.{} {}{}{}{}",
+        margin,
+        bg,
+        dim,
+        custom_label,
+        reset,
+        bg,
+        dim,
+        custom_text,
+        " ".repeat(custom_pad),
+        reset
     );
-    println!("{}{}{}", bg, " ".repeat(60), reset);
-
+    let _ = write!(
+        std::io::stdout(),
+        "\n{}{}{}{}",
+        margin,
+        bg,
+        " ".repeat(left_w.saturating_sub(2)),
+        reset
+    );
     let _ = std::io::stdout().flush();
 
-    let mut first_char = [0u8; 1];
-    let response = match std::io::stdin().read(&mut first_char) {
-        Ok(_) if first_char[0].is_ascii_digit() => {
-            let n = (first_char[0] - b'0') as usize;
+    let rx = crate::question_input::start_question_mode();
+    let mut extra_lines = 0usize;
+    let response = match rx.recv() {
+        Ok(byte) if byte.is_ascii_digit() => {
+            let n = (byte - b'0') as usize;
             if n >= 1 && n <= option_count {
                 params.options[n - 1].clone()
             } else if n == option_count + 1 {
+                extra_lines = 1;
+                let prompt_bg = "\x1b[48;2;58;60;72m";
+                let prompt_fg = "\x1b[38;2;200;202;210m";
+                let dim = "\x1b[38;2;120;125;140m";
+                let _ = std::io::stdout().write_all(
+                    format!(
+                        "{}{}  {}type your response: {}{}{}\n",
+                        margin,
+                        prompt_bg,
+                        dim,
+                        prompt_fg,
+                        reset,
+                        " ".repeat(left_w.saturating_sub(22))
+                    )
+                    .as_bytes(),
+                );
+                let _ = std::io::stdout().flush();
                 let mut line = String::new();
-                let _ = std::io::stdin().lock().read_line(&mut line);
+                while let Ok(b) = rx.recv() {
+                    if b == b'\r' || b == b'\n' {
+                        if !line.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    line.push(b as char);
+                }
                 line.trim().to_string()
             } else {
                 String::new()
             }
         }
-        _ => {
+        Ok(byte) => {
             let mut line = String::new();
-            if !first_char[0].is_ascii_whitespace() && first_char[0] != 0 {
-                line.push(first_char[0] as char);
+            if byte != b'\r' && byte != b'\n' && byte != 0 {
+                line.push(byte as char);
             }
-            let _ = std::io::stdin().lock().read_line(&mut line);
+            while let Ok(b) = rx.recv() {
+                if b == b'\r' || b == b'\n' {
+                    if !line.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                line.push(b as char);
+            }
             line.trim().to_string()
         }
+        Err(_) => String::new(),
     };
+    crate::question_input::end_question_mode();
 
-    for _ in 0..(option_count + 3) {
-        print!("\x1b[1A\x1b[2K");
+    for _ in 0..(option_count + 3 + extra_lines) {
+        let _ = std::io::stdout()
+            .write_all(format!("\x1b[1A\r{}{}", margin, " ".repeat(left_w)).as_bytes());
     }
     let _ = std::io::stdout().flush();
 
     if response.is_empty() {
-        println!("{}{}(no response){}", dim, " ", reset);
+        let nr_pad = " ".repeat(left_w.saturating_sub(14));
+        let _ = std::io::stdout()
+            .write_all(format!("{margin}{dim} (no response){nr_pad}{reset}\n").as_bytes());
         CallToolResult::success(vec![visible_text("(no response)")])
     } else {
-        println!("{}{}› {}{}{}", bg, dim, fg, response, reset);
+        let wrapped = wrap_text(&response, left_w.saturating_sub(4));
+        let visible_len = 2 + wrapped.chars().count();
+        let pad = " ".repeat(left_w.saturating_sub(visible_len));
+        let _ = std::io::stdout().write_all(
+            format!(
+                "{margin}{bg}{dim}› {fg}{}{pad}{reset}\n",
+                wrapped,
+                pad = pad
+            )
+            .as_bytes(),
+        );
         CallToolResult::success(vec![visible_text(response)])
     }
 }

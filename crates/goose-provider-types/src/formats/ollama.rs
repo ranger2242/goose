@@ -9,7 +9,7 @@
 //! - qwen3-coder
 //! - qwen3-coder-32b
 
-use crate::conversation::message::{Message, MessageContentBlock};
+use crate::conversation::message::{Message, MessageContentBlock, SystemNotificationType};
 use crate::{
     conversation::token_usage::ProviderUsage,
     formats::openai::{self, is_valid_function_name},
@@ -77,6 +77,71 @@ pub fn parse_xml_tool_calls(content: &str) -> (Option<String>, Vec<MessageConten
     }
 
     (prefix, tool_calls)
+}
+
+/// Parse XML-style tool calls and extract ALL text segments (before, between, and after tool calls).
+///
+/// Returns (text_segments, tool_calls) where text_segments is a list of text blocks
+/// that appear between tool call XML blocks.
+fn parse_xml_tool_calls_full(content: &str) -> (Vec<String>, Vec<MessageContentBlock>) {
+    let function_re = Regex::new(r"<function=([^>]+)>([\s\S]*?)</function>").unwrap();
+    let param_re = Regex::new(r"<parameter=([^>]+)>([\s\S]*?)</parameter>").unwrap();
+
+    let mut tool_calls = Vec::new();
+    let mut text_segments = Vec::new();
+    let mut last_end = 0usize;
+
+    for func_cap in function_re.captures_iter(content) {
+        let match_start = func_cap.get(0).unwrap().start();
+        let match_end = func_cap.get(0).unwrap().end();
+
+        if match_start > last_end {
+            let between = content.get(last_end..match_start).unwrap_or("").trim();
+            if !between.is_empty() {
+                text_segments.push(between.to_string());
+            }
+        }
+
+        let function_name = func_cap[1].trim().to_string();
+        let function_body = &func_cap[2];
+        let mut arguments = serde_json::Map::new();
+        for param_cap in param_re.captures_iter(function_body) {
+            let param_name = param_cap[1].trim().to_string();
+            let param_value = param_cap[2].trim().to_string();
+            arguments.insert(param_name, serde_json::Value::String(param_value));
+        }
+
+        let id = Uuid::new_v4().to_string();
+
+        if is_valid_function_name(&function_name) {
+            tool_calls.push(MessageContentBlock::tool_request(
+                id,
+                Ok(CallToolRequestParams::new(function_name)
+                    .with_arguments(object(serde_json::Value::Object(arguments)))),
+            ));
+        } else {
+            let error = ErrorData {
+                code: ErrorCode::INVALID_REQUEST,
+                message: Cow::from(format!(
+                    "The provided function name '{}' had invalid characters, it must match this regex [a-zA-Z0-9_-]+",
+                    function_name
+                )),
+                data: None,
+            };
+            tool_calls.push(MessageContentBlock::tool_request(id, Err(error)));
+        }
+
+        last_end = match_end;
+    }
+
+    if last_end < content.len() {
+        let trailing = content.get(last_end..).unwrap_or("").trim();
+        if !trailing.is_empty() {
+            text_segments.push(trailing.to_string());
+        }
+    }
+
+    (text_segments, tool_calls)
 }
 
 /// Convert OpenAI's API response to internal Message format, with XML tool call fallback.
@@ -152,8 +217,12 @@ fn is_text_only_message(message: &Message) -> bool {
 ///
 /// This wraps the standard OpenAI streaming handler and post-processes messages
 /// to detect and parse XML tool calls. When XML markers are detected in text
-/// messages, it buffers them until the stream completes, then parses and emits
-/// the tool calls.
+/// messages, it:
+/// - Streams text before the first `<function=` marker live as it arrives
+/// - Emits a thinking notification so the UI shows a progress indicator
+/// - Buffers the XML tool call portion until the stream completes
+/// - At the end, emits any text between/after tool calls that wasn't streamed
+/// - Emits the parsed tool calls
 ///
 /// This approach avoids exposing any internal types from openai.rs.
 pub fn response_to_streaming_message_ollama<S>(
@@ -170,6 +239,7 @@ where
 
         let mut accumulated_text = String::new();
         let mut xml_detected = false;
+        let mut thinking_notified = false;
         let mut last_usage: Option<ProviderUsage> = None;
 
         while let Some(result) = base_stream.next().await {
@@ -189,6 +259,26 @@ where
                     }
 
                     if xml_detected {
+                        if !thinking_notified {
+                            if let Some(pos) = accumulated_text.find("<function=") {
+                                let after = accumulated_text.get(pos + "<function=".len()..).unwrap_or("");
+                                if let Some(gt_pos) = after.find('>') {
+                                    let name = after.get(..gt_pos).unwrap_or("").trim();
+                                    if is_valid_function_name(name) {
+                                        let notify_msg = Message::new(
+                                            Role::Assistant,
+                                            chrono::Utc::now().timestamp(),
+                                            vec![MessageContentBlock::system_notification(
+                                                SystemNotificationType::ThinkingMessage,
+                                                "Preparing tool call…",
+                                            )],
+                                        );
+                                        yield (Some(notify_msg), None);
+                                        thinking_notified = true;
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                 }
@@ -200,12 +290,19 @@ where
         }
 
         if xml_detected && !accumulated_text.is_empty() {
-            let (prefix, xml_tool_calls) = parse_xml_tool_calls(&accumulated_text);
+            let (text_segments, xml_tool_calls) = parse_xml_tool_calls_full(&accumulated_text);
 
             if !xml_tool_calls.is_empty() {
                 let mut contents = Vec::new();
-                if let Some(prefix_text) = prefix {
-                    contents.push(MessageContentBlock::text(prefix_text));
+
+                // The first text segment (before the first <function=) was already
+                // streamed live, so skip it. Subsequent segments (between/after tool
+                // calls) were buffered and need to be emitted now.
+                for (i, seg) in text_segments.iter().enumerate() {
+                    if i == 0 {
+                        continue;
+                    }
+                    contents.push(MessageContentBlock::text(seg));
                 }
                 contents.extend(xml_tool_calls);
 

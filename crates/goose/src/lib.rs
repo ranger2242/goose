@@ -36,6 +36,7 @@ pub mod plugins;
 pub mod posthog;
 pub mod prompt_template;
 pub mod providers;
+pub mod question_input;
 pub mod recipe;
 pub mod recipe_deeplink;
 pub mod scheduler;

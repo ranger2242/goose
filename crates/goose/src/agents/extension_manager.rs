@@ -298,7 +298,11 @@ fn recover_mangled_tool_name<'a>(
             .split_once("__")
             .map(|(extension, tool)| format!("{extension}.{tool}"));
 
-        let matches = stripped == name || separator_mangled.as_deref() == Some(stripped);
+        let suffix = name.rsplit_once("__").map(|(_, tool)| tool);
+        let matches = stripped == name
+            || separator_mangled.as_deref() == Some(stripped)
+            || suffix.is_some_and(|s| s == stripped)
+            || suffix.is_some_and(|s| s.starts_with(stripped) && stripped.len() >= 3);
         if name == emitted || !matches {
             continue;
         }
@@ -3350,6 +3354,27 @@ mod tests {
         assert_eq!(
             recover_mangled_tool_name("dotted.db.query", dotted_tool.iter().copied()).as_deref(),
             Some("dotted__db.query")
+        );
+
+        let prefixed_tools = [
+            "extensionmanager__search_available_extensions",
+            "developer__shell",
+        ];
+        assert_eq!(
+            recover_mangled_tool_name(
+                "search_available_extensions",
+                prefixed_tools.iter().copied()
+            )
+            .as_deref(),
+            Some("extensionmanager__search_available_extensions")
+        );
+        assert_eq!(
+            recover_mangled_tool_name("shell", prefixed_tools.iter().copied()).as_deref(),
+            Some("developer__shell")
+        );
+        assert_eq!(
+            recover_mangled_tool_name("search", prefixed_tools.iter().copied()).as_deref(),
+            Some("extensionmanager__search_available_extensions")
         );
     }
 

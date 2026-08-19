@@ -566,11 +566,11 @@ impl CliSession {
             .await;
 
         if result.is_ok() {
-            println!(
+            output::locked_println(&format!(
                 "\n  {} {}",
                 console::style("●").red(),
                 console::style(format!("session closed · {}", &self.session_id)).dim()
-            );
+            ));
         }
 
         result
@@ -597,6 +597,15 @@ impl CliSession {
             self.response_state.clone(),
         );
 
+        let blink_token = self.interrupt_token.clone();
+        let blink_handle = std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if blink_token.lock().map(|t| t.is_cancelled()).unwrap_or(true) {
+                break;
+            }
+            output::mark_right_pane_dirty();
+        });
+
         let result = self.run_interactive_inner(prompt, input_rx).await;
 
         drop(input_tx);
@@ -606,6 +615,7 @@ impl CliSession {
         output::teardown_context_bar();
 
         let _ = input_handle;
+        let _ = blink_handle;
 
         if result.is_ok() {
             std::process::exit(0);
@@ -647,11 +657,16 @@ impl CliSession {
                     _ = interval.tick() => {}
                 }
 
+                if goose::question_input::is_question_mode() {
+                    continue;
+                }
+
                 let current_size = output::terminal_size();
                 if current_size != last_size {
                     output::handle_resize();
                     last_size = current_size;
                 }
+                output::update_stored_term_width();
 
                 let session = match session_manager.get_session(&session_id, false).await {
                     Ok(s) => s,
@@ -676,7 +691,6 @@ impl CliSession {
                         .await
                         .unwrap_or_else(|_| model_config.context_limit())
                 };
-
                 let total_tokens = session.usage.total_tokens.unwrap_or(0) as usize;
                 let subagent_count = active_subagents.load(std::sync::atomic::Ordering::Relaxed);
                 output::render_context_bar(
@@ -691,6 +705,8 @@ impl CliSession {
                     &model_config.model_name,
                     subagent_count,
                 );
+                output::render_right_pane();
+                output::render_left_bottom_pane();
             }
         })
     }
@@ -965,7 +981,10 @@ impl CliSession {
 
                 let elapsed = start_time.elapsed();
                 let elapsed_str = format_elapsed_time(elapsed);
-                println!("{}", console::style(format!("  ⏱ {}", elapsed_str)).dim());
+                output::locked_println(&format!(
+                    "{}",
+                    console::style(format!("  ⏱ {}", elapsed_str)).dim()
+                ));
             }
             RunMode::Plan => {
                 let mut plan_messages = self.messages.clone();
@@ -1008,7 +1027,10 @@ impl CliSession {
 
                 let elapsed = start_time.elapsed();
                 let elapsed_str = format_elapsed_time(elapsed);
-                println!("{}", console::style(format!("  ⏱ {}", elapsed_str)).dim());
+                output::locked_println(&format!(
+                    "{}",
+                    console::style(format!("  ⏱ {}", elapsed_str)).dim()
+                ));
             }
             RunMode::Plan => {
                 let mut plan_messages = self.messages.clone();
@@ -1860,7 +1882,8 @@ impl CliSession {
                             cancel_token_clone.cancel();
                             drop(stream);
                             if let Err(e) = self.handle_interrupted_messages(false).await {
-                                eprintln!("Error handling interruption: {}", e);
+                                output::set_tool_pane_mode(false);
+                                output::locked_println(&format!("Error handling interruption: {}", e));
                             } else if !is_stream_json_mode {
                                 output::render_error(
                                     "The error above was an exception we were not able to handle.\n\
@@ -1877,12 +1900,12 @@ impl CliSession {
                 _ = cancel_token_clone.cancelled() => {
                     drop(stream);
                     if let Err(e) = self.handle_interrupted_messages(true).await {
-                        eprintln!("Error handling interruption: {}", e);
+                        output::set_tool_pane_mode(false);
+                        output::locked_println(&format!("Error handling interruption: {}", e));
                     }
                     if !is_json_mode && !is_stream_json_mode {
-                        println!(
-                            "{}",
-                            console::style("**interrupted**").true_color(220, 140, 50)
+                        output::locked_println(
+                            &format!("{}", console::style("**interrupted**").true_color(220, 140, 50)),
                         );
                     }
                     break;
@@ -1896,10 +1919,9 @@ impl CliSession {
         if !is_json_mode && !is_stream_json_mode {
             output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
             if group_header_shown {
-                println!();
+                output::locked_write("\n");
             }
             output::notify_response_complete();
-            output::print_response_separator();
         }
 
         if is_json_mode {
@@ -2161,18 +2183,18 @@ impl CliSession {
             return;
         }
 
-        println!(
+        output::locked_println(&format!(
             "\n  {} {}",
             console::style("↻").cyan(),
             console::style(format!("{} messages restored", messages.len())).dim()
-        );
+        ));
 
         // Render each message
         for message in &messages {
             output::render_message(message, self.debug);
         }
 
-        println!();
+        output::locked_write("\n");
     }
 
     pub async fn get_session(&self) -> Result<goose::session::Session> {
@@ -2226,6 +2248,7 @@ impl CliSession {
                     subagent_count,
                     &self.response_state,
                 );
+                output::render_right_pane();
 
                 if show_cost {
                     output::display_cost_usage(
@@ -2249,6 +2272,7 @@ impl CliSession {
                     subagent_count,
                     &self.response_state,
                 );
+                output::render_right_pane();
             }
         }
 
@@ -2969,7 +2993,8 @@ fn handle_agent_error(e: &anyhow::Error, is_stream_json_mode: bool) {
     }
 
     if !is_stream_json_mode {
-        eprintln!("Error: {}", error_msg);
+        output::set_tool_pane_mode(false);
+        output::locked_println(&format!("Error: {}", error_msg));
     }
 }
 

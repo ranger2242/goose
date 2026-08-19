@@ -108,6 +108,33 @@ pub fn get_newline_key() -> char {
         .unwrap_or('j')
 }
 
+struct RightPaneScrollHandler {
+    lines: usize,
+    up: bool,
+}
+
+impl rustyline::ConditionalEventHandler for RightPaneScrollHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        let lines = if self.lines == 0 {
+            super::output::right_pane_content_rows()
+        } else {
+            self.lines
+        };
+        if self.up {
+            super::output::right_pane_scroll_up(lines);
+        } else {
+            super::output::right_pane_scroll_down(lines);
+        }
+        Some(rustyline::Cmd::Noop)
+    }
+}
+
 /// Determine whether the editor should be used for every prompt.
 ///
 /// When `goose_prompt_editor` is configured, defaults to `true` (backward compat).
@@ -186,6 +213,35 @@ pub fn get_input(
     editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::Char('c'), rustyline::Modifiers::CTRL),
         rustyline::EventHandler::Conditional(Box::new(CtrlCHandler::new(completion_cache))),
+    );
+
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::Up, rustyline::Modifiers::SHIFT),
+        rustyline::EventHandler::Conditional(Box::new(RightPaneScrollHandler {
+            lines: 1,
+            up: true,
+        })),
+    );
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::Down, rustyline::Modifiers::SHIFT),
+        rustyline::EventHandler::Conditional(Box::new(RightPaneScrollHandler {
+            lines: 1,
+            up: false,
+        })),
+    );
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::PageUp, rustyline::Modifiers::NONE),
+        rustyline::EventHandler::Conditional(Box::new(RightPaneScrollHandler {
+            lines: 0,
+            up: true,
+        })),
+    );
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::PageDown, rustyline::Modifiers::NONE),
+        rustyline::EventHandler::Conditional(Box::new(RightPaneScrollHandler {
+            lines: 0,
+            up: false,
+        })),
     );
 
     let input = match read_paste_aware_input(editor, paste_state) {
@@ -586,6 +642,19 @@ pub fn spawn_concurrent_input(
                 Err(_) => break,
             };
 
+            if goose::question_input::is_question_mode() {
+                match key {
+                    console::Key::Char(c) => {
+                        goose::question_input::forward_question_key(c as u8);
+                    }
+                    console::Key::Enter => {
+                        goose::question_input::forward_question_key(b'\r');
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             match key {
                 console::Key::Char('\r') | console::Key::Enter => {
                     let line = buffer.trim().to_string();
@@ -755,6 +824,14 @@ pub fn spawn_concurrent_input(
                     }
                     let count = super::output::queued_message_count();
                     super::output::render_input_line(&buffer, cursor, count, &response_state);
+                }
+                console::Key::PageUp => {
+                    let lines = super::output::right_pane_content_rows();
+                    super::output::right_pane_scroll_up(lines);
+                }
+                console::Key::PageDown => {
+                    let lines = super::output::right_pane_content_rows();
+                    super::output::right_pane_scroll_down(lines);
                 }
                 _ => {}
             }

@@ -37,17 +37,25 @@ impl TodoClient {
                 indoc! {r#"
                 Your todo content is automatically available in your context.
 
+                This tool is ONLY for tracking actionable tasks with completion status.
+                Do NOT use it for file listings, summaries, code analysis, or any non-task content.
+
                 Workflow:
-                - Start: write initial checklist
-                - During: update progress
-                - End: verify all complete
+                - Start: write initial checklist of tasks to complete
+                - During: update progress by marking tasks [x], [~], or [ ]
+                - End: verify all tasks are complete
+
+                Every line MUST be a checklist item using one of:
+                - [x] Completed task
+                - [~] In-progress task
+                - [ ] Pending task
 
                 Template:
-                - [x] Requirement 1
-                - [ ] Task
-                  - [ ] Sub-task
-                - [ ] Requirement 2
-                - [ ] Another task
+                - [ ] Implement feature A
+                - [ ] Write tests for feature B
+                  - [ ] Unit tests
+                  - [ ] Integration tests
+                - [x] Set up project structure
             "#}
                 .to_string(),
             );
@@ -117,11 +125,13 @@ impl TodoClient {
         vec![Tool::new(
             "todo_write".to_string(),
             indoc! {r#"
-                    Overwrite the entire TODO content.
+                    Overwrite the entire TODO content with a checklist of actionable tasks.
 
-                    The content persists across conversation turns and compaction. Use this for:
-                    - Task tracking and progress updates
-                    - Important notes and reminders
+                    This tool is ONLY for tracking actionable tasks that have a completion status.
+                    Do NOT use it for file listings, code analysis, summaries, or any non-task content.
+                    Every line must be a checklist item: "- [x]", "- [~]", or "- [ ]".
+
+                    The content persists across conversation turns and compaction.
 
                     WARNING: This operation completely replaces the existing content. Always include
                     all content you want to keep, not just the changes.
