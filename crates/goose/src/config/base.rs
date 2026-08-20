@@ -14,6 +14,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use thiserror::Error;
 
 fn write_secrets_file(path: &Path, content: &str) -> std::io::Result<()> {
@@ -127,6 +128,16 @@ impl From<keyring::Error> for ConfigError {
 /// environment variable OPENAI_API_KEY
 ///
 /// For goose-specific configuration, consider prefixing with "goose_" to avoid conflicts.
+/// Cached merged config mapping alongside the mtimes of the source files
+/// used to build it. When the mtimes haven't changed, the cached mapping can
+/// be reused without re-reading or re-parsing the files.
+struct CachedConfig {
+    mapping: Mapping,
+    /// `(path, mtime)` for each config file consulted. `None` mtime means the
+    /// file did not exist; if it appears later, the cache is invalidated.
+    file_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
 pub struct Config {
     /// Ordered list of config files to load and merge.
     /// Later entries take precedence over earlier ones.
@@ -135,6 +146,7 @@ pub struct Config {
     secrets: SecretStorage,
     guard: Mutex<()>,
     secrets_cache: Arc<Mutex<Option<HashMap<String, Value>>>>,
+    config_cache: Mutex<Option<CachedConfig>>,
 }
 
 enum SecretStorage {
@@ -185,6 +197,7 @@ impl Default for Config {
             },
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            config_cache: Mutex::new(None),
         };
 
         let keyring_disabled = env::var("GOOSE_DISABLE_KEYRING").is_ok()
@@ -197,6 +210,7 @@ impl Default for Config {
             secrets,
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            config_cache: Mutex::new(None),
         }
     }
 }
@@ -415,6 +429,7 @@ impl Config {
             secrets,
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            config_cache: Mutex::new(None),
         })
     }
 
@@ -433,6 +448,7 @@ impl Config {
             },
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            config_cache: Mutex::new(None),
         })
     }
 
@@ -447,6 +463,7 @@ impl Config {
             },
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
+            config_cache: Mutex::new(None),
         })
     }
 
@@ -461,7 +478,9 @@ impl Config {
     }
 
     pub fn clear(&self) -> Result<(), ConfigError> {
-        Ok(std::fs::remove_file(self.write_path())?)
+        let result = std::fs::remove_file(self.write_path());
+        self.invalidate();
+        Ok(result?)
     }
 
     pub fn path(&self) -> String {
@@ -494,6 +513,35 @@ impl Config {
     }
 
     fn load(&self) -> Result<Mapping, ConfigError> {
+        // Collect current mtimes for all config paths. Files that don't exist
+        // are recorded as `None` so a later appearance invalidates the cache.
+        let current_mtimes: Vec<(PathBuf, Option<SystemTime>)> = self
+            .config_paths
+            .iter()
+            .map(|path| {
+                let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                (path.clone(), mtime)
+            })
+            .collect();
+
+        // Fast path: if the cache is valid (all mtimes match), return the
+        // cached mapping without touching the filesystem again.
+        {
+            let cache = self.config_cache.lock().unwrap();
+            if let Some(ref cached) = *cache {
+                let mtimes_match = cached.file_mtimes.len() == current_mtimes.len()
+                    && cached
+                        .file_mtimes
+                        .iter()
+                        .zip(current_mtimes.iter())
+                        .all(|((_, a), (_, b))| a == b);
+                if mtimes_match {
+                    return Ok(cached.mapping.clone());
+                }
+            }
+        }
+
+        // Cache miss: read and merge all config files from disk.
         let mut merged = Mapping::new();
 
         for path in &self.config_paths {
@@ -515,6 +563,15 @@ impl Config {
         }
 
         crate::config::migrations::run_read_migrations(&mut merged);
+
+        // Store the freshly loaded mapping + mtimes in the cache. Another
+        // thread may have loaded concurrently; the last writer wins, which is
+        // fine since the result is deterministic for the same file contents.
+        let mut cache = self.config_cache.lock().unwrap();
+        *cache = Some(CachedConfig {
+            mapping: merged.clone(),
+            file_mtimes: current_mtimes,
+        });
 
         Ok(merged)
     }
@@ -606,6 +663,10 @@ impl Config {
 
         // Atomically replace the original file
         std::fs::rename(&temp_path, &target_path)?;
+
+        // The write path's mtime has changed; drop the cached mapping so the
+        // next `load()` re-reads from disk.
+        self.invalidate();
 
         Ok(())
     }
@@ -1031,6 +1092,16 @@ impl Config {
 
     pub fn invalidate_secrets_cache(&self) {
         let mut cache = self.secrets_cache.lock().unwrap();
+        *cache = None;
+    }
+
+    /// Drop the in-memory config cache so the next `load()` re-reads from disk.
+    ///
+    /// Called automatically after every config write (`save_values`, `clear`).
+    /// Exposed publicly for callers that modify config files outside the
+    /// `Config` API (e.g. external tooling that edits `config.yaml` directly).
+    pub fn invalidate(&self) {
+        let mut cache = self.config_cache.lock().unwrap();
         *cache = None;
     }
 
@@ -2674,5 +2745,115 @@ extensions:
             Some(ThinkingEffort::High)
         );
         assert_eq!(Config::legacy_gemini3_thinking_effort("auto"), None);
+    }
+
+    #[test]
+    fn config_cache_hit_returns_cached_value() -> Result<(), ConfigError> {
+        let config_file = NamedTempFile::new().unwrap();
+        let secrets_file = NamedTempFile::new().unwrap();
+        std::fs::write(config_file.path(), "test_key: value_a\n")?;
+
+        let config = Config::new_with_file_secrets(config_file.path(), secrets_file.path())?;
+
+        let v1: String = config.get_param("test_key")?;
+        assert_eq!(v1, "value_a");
+
+        // Corrupt the file but preserve the original mtime so the cache
+        // should still be valid and the corrupt content never read.
+        let original_mtime = std::fs::metadata(config_file.path())?.modified()?;
+        std::fs::write(config_file.path(), "this is: not: valid: yaml: {{{{")?;
+        let file = std::fs::File::open(config_file.path())?;
+        let times = std::fs::FileTimes::new().set_modified(original_mtime);
+        file.set_times(times)?;
+        drop(file);
+
+        // Cache hit: should return the old value, not read the corrupt file.
+        let v2: String = config.get_param("test_key")?;
+        assert_eq!(v2, "value_a");
+
+        Ok(())
+    }
+
+    #[test]
+    fn config_cache_invalidates_on_set_param() -> Result<(), ConfigError> {
+        let config = new_test_config();
+
+        config.set_param("cache_key", "value_a")?;
+        let v1: String = config.get_param("cache_key")?;
+        assert_eq!(v1, "value_a");
+
+        config.set_param("cache_key", "value_b")?;
+        let v2: String = config.get_param("cache_key")?;
+        assert_eq!(v2, "value_b");
+
+        Ok(())
+    }
+
+    #[test]
+    fn config_cache_invalidates_on_mtime_change() -> Result<(), ConfigError> {
+        let config_file = NamedTempFile::new().unwrap();
+        let secrets_file = NamedTempFile::new().unwrap();
+        std::fs::write(config_file.path(), "mtime_key: first\n")?;
+
+        let config = Config::new_with_file_secrets(config_file.path(), secrets_file.path())?;
+
+        let v1: String = config.get_param("mtime_key")?;
+        assert_eq!(v1, "first");
+
+        // Ensure the mtime changes (some filesystems have 1s resolution).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(config_file.path(), "mtime_key: second\n")?;
+
+        let v2: String = config.get_param("mtime_key")?;
+        assert_eq!(v2, "second");
+
+        Ok(())
+    }
+
+    #[test]
+    fn config_cache_invalidates_on_clear() -> Result<(), ConfigError> {
+        let config = new_test_config();
+
+        config.set_param("clear_key", "value")?;
+        let v: String = config.get_param("clear_key")?;
+        assert_eq!(v, "value");
+
+        config.clear()?;
+        let result: Result<String, ConfigError> = config.get_param("clear_key");
+        assert!(matches!(result, Err(ConfigError::NotFound(_))));
+
+        Ok(())
+    }
+
+    #[test]
+    fn config_cache_invalidates_on_invalidate_call() -> Result<(), ConfigError> {
+        let config_file = NamedTempFile::new().unwrap();
+        let secrets_file = NamedTempFile::new().unwrap();
+        std::fs::write(config_file.path(), "inv_key: old\n")?;
+
+        let config = Config::new_with_file_secrets(config_file.path(), secrets_file.path())?;
+
+        let v1: String = config.get_param("inv_key")?;
+        assert_eq!(v1, "old");
+
+        // Overwrite the file directly (bypassing the Config API) while
+        // preserving mtime so the mtime check alone would NOT invalidate.
+        let original_mtime = std::fs::metadata(config_file.path())?.modified()?;
+        std::fs::write(config_file.path(), "inv_key: new\n")?;
+        let file = std::fs::File::open(config_file.path())?;
+        let times = std::fs::FileTimes::new().set_modified(original_mtime);
+        file.set_times(times)?;
+        drop(file);
+
+        // Without explicit invalidation, the cache still serves the old value.
+        let v2: String = config.get_param("inv_key")?;
+        assert_eq!(v2, "old");
+
+        // After explicit invalidation, the new value is loaded.
+        config.invalidate();
+        let v3: String = config.get_param("inv_key")?;
+        assert_eq!(v3, "new");
+
+        Ok(())
     }
 }
