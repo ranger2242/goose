@@ -906,7 +906,14 @@ pub async fn resolve_model_spec(spec: &str) -> Result<(String, HfGgufFile)> {
             resolved.files.len()
         );
     }
-    Ok((repo_id, resolved.files.into_iter().next().unwrap()))
+    Ok((
+        repo_id,
+        resolved
+            .files
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Model '{}' resolved to zero files", spec))?,
+    ))
 }
 
 /// Recommend which quantization variant to use based on available memory.
@@ -1180,35 +1187,39 @@ mod tests {
         assert_eq!(mlx_variant_id("Qwen/Qwen3.6-35B-A3B-FP8", &None), "fp8");
     }
 
-    fn test_model(repo_id: &str) -> HfModelInfo {
-        HfModelInfo {
+    fn test_model(repo_id: &str) -> Result<HfModelInfo> {
+        let (author, model_name) = repo_id
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("Invalid repo_id format: {}", repo_id))?;
+        Ok(HfModelInfo {
             repo_id: repo_id.to_string(),
-            author: repo_id.split_once('/').unwrap().0.to_string(),
-            model_name: repo_id.split_once('/').unwrap().1.to_string(),
+            author: author.to_string(),
+            model_name: model_name.to_string(),
             downloads: 1,
             gguf_files: Vec::new(),
             variants: Vec::new(),
-        }
+        })
     }
 
     #[test]
-    fn append_optional_mlx_results_extends_on_success() {
-        let mut results = vec![test_model("gguf/repo")];
+    fn append_optional_mlx_results_extends_on_success() -> Result<()> {
+        let mut results = vec![test_model("gguf/repo")?];
 
         append_optional_mlx_results(
             &mut results,
-            Ok(vec![test_model("mlx/repo")]),
+            Ok(vec![test_model("mlx/repo")?]),
             "search-query",
         );
 
         assert_eq!(results.len(), 2);
         assert!(results.iter().any(|model| model.repo_id == "gguf/repo"));
         assert!(results.iter().any(|model| model.repo_id == "mlx/repo"));
+        Ok(())
     }
 
     #[test]
-    fn append_optional_mlx_results_preserves_existing_on_error() {
-        let mut results = vec![test_model("gguf/repo")];
+    fn append_optional_mlx_results_preserves_existing_on_error() -> Result<()> {
+        let mut results = vec![test_model("gguf/repo")?];
 
         append_optional_mlx_results(
             &mut results,
@@ -1218,6 +1229,7 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].repo_id, "gguf/repo");
+        Ok(())
     }
 
     #[test]

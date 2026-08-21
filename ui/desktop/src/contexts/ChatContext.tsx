@@ -1,4 +1,4 @@
-import React, { createContext, useContext, ReactNode } from 'react';
+import React, { createContext, useContext, ReactNode, useMemo, useCallback } from 'react';
 import { ChatType } from '../types/chat';
 import { Recipe } from '../recipe';
 
@@ -6,7 +6,10 @@ import { Recipe } from '../recipe';
 export const DEFAULT_CHAT_TITLE = 'New Chat';
 
 interface ChatContextType {
-  chat: ChatType;
+  sessionId: string;
+  name: string;
+  recipe?: Recipe | null;
+  recipeParameterValues?: Record<string, string> | null;
   setChat: (chat: ChatType) => void;
   resetChat: () => void;
   hasActiveSession: boolean;
@@ -31,7 +34,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
   setChat,
   contextKey = 'hub',
 }) => {
-  const resetChat = () => {
+  const resetChat = useCallback(() => {
     setChat({
       sessionId: '',
       name: DEFAULT_CHAT_TITLE,
@@ -39,34 +42,54 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
       recipe: null,
       recipeParameterValues: null,
     });
-  };
+  }, [setChat]);
 
-  const setRecipe = (recipe: Recipe | null) => {
-    setChat({
-      ...chat,
-      recipe: recipe,
-      recipeParameterValues: null,
-    });
-  };
+  const setRecipe = useCallback(
+    (recipe: Recipe | null) => {
+      setChat({
+        ...chat,
+        recipe: recipe,
+        recipeParameterValues: null,
+      });
+    },
+    [chat, setChat]
+  );
 
-  const clearRecipe = () => {
+  const clearRecipe = useCallback(() => {
     setChat({
       ...chat,
       recipe: null,
     });
-  };
+  }, [chat, setChat]);
 
   const hasActiveSession = chat.messages.length > 0;
 
-  const value: ChatContextType = {
-    chat,
-    setChat,
-    resetChat,
-    hasActiveSession,
-    setRecipe,
-    clearRecipe,
-    contextKey,
-  };
+  const value: ChatContextType = useMemo(
+    () => ({
+      sessionId: chat.sessionId,
+      name: chat.name,
+      recipe: chat.recipe,
+      recipeParameterValues: chat.recipeParameterValues,
+      setChat,
+      resetChat,
+      hasActiveSession,
+      setRecipe,
+      clearRecipe,
+      contextKey,
+    }),
+    [
+      chat.sessionId,
+      chat.name,
+      chat.recipe,
+      chat.recipeParameterValues,
+      chat.messages.length,
+      setChat,
+      resetChat,
+      setRecipe,
+      clearRecipe,
+      contextKey,
+    ]
+  );
 
   return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>;
 };

@@ -285,6 +285,14 @@ pub fn response_to_message(response: &Value) -> Result<Message> {
         }
     }
 
+    if response
+        .get("stop_reason")
+        .and_then(|s| s.as_str())
+        .is_some_and(|reason| reason == "max_tokens")
+    {
+        message.metadata.output_token_limit_reached = true;
+    }
+
     Ok(message)
 }
 
@@ -406,6 +414,34 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(12));
         assert_eq!(usage.output_tokens, Some(15));
         assert_eq!(usage.total_tokens, Some(27)); // 12 + 15
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_max_tokens_stop_reason_sets_output_token_limit_flag() -> Result<()> {
+        let response = json!({
+            "id": "msg_123",
+            "type": "message",
+            "role": "assistant",
+            "content_list": [{
+                "type": "text",
+                "text": "Partial response"
+            }],
+            "model": "claude-4-sonnet",
+            "stop_reason": "max_tokens",
+            "stop_sequence": null,
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 4096
+            }
+        });
+
+        let message = response_to_message(&response)?;
+        assert!(
+            message.metadata.output_token_limit_reached,
+            "max_tokens stop_reason should set output_token_limit_reached"
+        );
 
         Ok(())
     }

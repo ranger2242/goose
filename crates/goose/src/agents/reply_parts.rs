@@ -27,6 +27,10 @@ use goose_providers::model::ModelConfig;
 use rmcp::model::Tool;
 use tracing::warn;
 
+static MODEL_ERROR_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"(?i)\b4\d{2}\b.*model|model.*\b4\d{2}\b").expect("valid static regex")
+});
+
 async fn enhance_model_error(
     error: ProviderError,
     provider: &Arc<dyn Provider>,
@@ -36,8 +40,7 @@ async fn enhance_model_error(
         return error;
     };
 
-    let re = Regex::new(r"(?i)\b4\d{2}\b.*model|model.*\b4\d{2}\b").unwrap();
-    if !re.is_match(msg) {
+    if !MODEL_ERROR_RE.is_match(msg) {
         return error;
     }
 
@@ -334,8 +337,12 @@ pub(crate) async fn stream_response_from_provider(
 ) -> Result<MessageStream, ProviderError> {
     let config = model_config.clone();
 
-    let projected_messages =
-        Conversation::new_unvalidated(messages.iter().cloned()).agent_visible_messages();
+    let projected_messages: Vec<Message> = messages
+        .iter()
+        .filter(|m| m.metadata.agent_visible)
+        .map(Message::agent_visible_content)
+        .filter(|m| !m.content.is_empty())
+        .collect();
     let (filtered_messages, _) =
         fix_conversation(Conversation::new_unvalidated(projected_messages));
     let filtered_messages = Conversation::new_unvalidated(merge_consecutive_messages_for_request(
@@ -726,12 +733,11 @@ impl Agent {
         schedule_id: Option<String>,
         usage: &ProviderUsage,
         post_compaction_context_tokens: Option<i32>,
+        provider_name: Option<&str>,
     ) -> Result<ProviderUsage> {
         let manager = self.config.session_manager.clone();
-        let session = manager.get_session(session_id, false).await?;
 
-        let (chunk_cost, cost_source) =
-            self.resolve_chunk_cost(usage, session.provider_name.as_deref());
+        let (chunk_cost, cost_source) = self.resolve_chunk_cost(usage, provider_name);
 
         let mut enriched = usage.clone();
         enriched.cost = chunk_cost;

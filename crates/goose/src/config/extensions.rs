@@ -31,6 +31,22 @@ pub fn name_to_key(name: &str) -> String {
     result.to_lowercase()
 }
 
+pub fn name_to_key_eq(name: &str, target: &str) -> bool {
+    let mut target_chars = target.chars();
+    for c in name.chars() {
+        let normalized = match c {
+            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => c,
+            c if c.is_whitespace() => continue,
+            _ => '_',
+        };
+        match target_chars.next() {
+            Some(t) if t.eq_ignore_ascii_case(&normalized) => {}
+            _ => return false,
+        }
+    }
+    target_chars.next().is_none()
+}
+
 pub(crate) fn is_extension_available(config: &ExtensionConfig) -> bool {
     match config {
         ExtensionConfig::Platform { name, .. } => {

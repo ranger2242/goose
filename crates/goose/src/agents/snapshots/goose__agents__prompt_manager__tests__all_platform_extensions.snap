@@ -84,19 +84,6 @@ Two modes:
 - Search mode: Use query with keywords/synonyms to find relevant messages
 - Load mode: Use session_id to get first and last messages of a specific session
 
-## code_execution
-
-### Instructions
-General:
-    - BATCH MULTIPLE TOOL CALLS INTO ONE `execute_typescript` CALL.
-    - These tools exists to reduce round-trips. When a task requires multiple tool calls:
-        - WRONG: Multiple `execute_typescript` calls, each with one tool
-        - RIGHT: One `execute_typescript` call with a script that calls all needed tools
-    - Only `return` and `console.log` data you need, tools could have very large responses.
-    - IMPORTANT: All tool calls are ASYNC. Use await for each call.
-WORKFLOW:
-    1. Use the `list_functions` and `get_function_details` tools to discover tools signatures and input/output types.
-    2. Write ONE script that calls ALL tools needed for the task and execute that script with `execute_typescript`, no need to import anything, all the namespaces returned by `list_functions` and `get_function_details` will be available globally.
 ## developer
 
 ### Instructions
@@ -112,7 +99,26 @@ and file sizes. When you need to search, prefer rg which correctly respects giti
 content. Then use cat or sed to gather the context you need, always reading before editing.
 Use write and edit to efficiently make changes. Test and verify as appropriate.
 
+When you need to read multiple files (e.g. for a code review), use read_multiple instead
+of separate read calls. This is far more efficient for your context window. You can use
+headers_only=true to survey file sizes first, then read the ones you need with
+max_lines_per_file to limit large files.
+
+When working on a large task that spans many files (e.g. a codebase review), use
+scratchpad_write to persist your findings and progress to disk. This survives context
+compaction — if your context is compacted, use scratchpad_read to recover your notes
+instead of re-reading all the files. A good pattern is:
+1. scratchpad_write key='file_index' with the list of files to review
+2. After reviewing each file, scratchpad_write key='findings' append=true with findings
+3. If context is compacted, scratchpad_read key='findings' to recover your work
+
 When running Python scripts or commands, always use `python3` instead of `python`.
+
+When you need to ask the user a question or need them to make a decision, use the
+ask_user_question tool. It presents a selection toolbar where the user can press a
+number key to pick an option or type their own custom response. Always provide
+meaningful options that cover the likely choices. Do not ask questions via plain
+text — use the tool instead so the user gets a clean selection UI.
 
 ## orchestrator
 
@@ -140,17 +146,25 @@ You have these skills at your disposal, when it is clear they can help you solve
 ### Instructions
 Your todo content is automatically available in your context.
 
+This tool is ONLY for tracking actionable tasks with completion status.
+Do NOT use it for file listings, summaries, code analysis, or any non-task content.
+
 Workflow:
-- Start: write initial checklist
-- During: update progress
-- End: verify all complete
+- Start: write initial checklist of tasks to complete
+- During: update progress by marking tasks [x], [~], or [ ]
+- End: verify all tasks are complete
+
+Every line MUST be a checklist item using one of:
+- [x] Completed task
+- [~] In-progress task
+- [ ] Pending task
 
 Template:
-- [x] Requirement 1
-- [ ] Task
-  - [ ] Sub-task
-- [ ] Requirement 2
-- [ ] Another task
+- [ ] Implement feature A
+- [ ] Write tests for feature B
+  - [ ] Unit tests
+  - [ ] Integration tests
+- [x] Set up project structure
 
 ## tom
 

@@ -241,6 +241,7 @@ where
         let mut xml_detected = false;
         let mut thinking_notified = false;
         let mut last_usage: Option<ProviderUsage> = None;
+        let mut pending_output_token_limit = false;
 
         while let Some(result) = base_stream.next().await {
             let (message_opt, usage) = result?;
@@ -250,6 +251,10 @@ where
             }
 
             if let Some(message) = message_opt {
+                if message.metadata.output_token_limit_reached {
+                    pending_output_token_limit = true;
+                }
+
                 if is_text_only_message(&message) {
                     let text = extract_text_from_message(&message);
                     accumulated_text.push_str(&text);
@@ -287,6 +292,12 @@ where
             } else {
                 yield (None, usage);
             }
+        }
+
+        if pending_output_token_limit {
+            let mut marker = Message::assistant();
+            marker.metadata.output_token_limit_reached = true;
+            yield (Some(marker), None);
         }
 
         if xml_detected && !accumulated_text.is_empty() {

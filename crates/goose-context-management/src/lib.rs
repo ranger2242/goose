@@ -33,7 +33,7 @@ pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.8;
 
 /// Everything compaction reads from the caller's conversation.
 pub trait CompactionInput {
-    fn messages(&self) -> Vec<Message>;
+    fn messages(&self) -> &[Message];
 
     fn templates(&self) -> Templates {
         Templates::default()
@@ -57,14 +57,14 @@ where
     O: CompactionOutput + ?Sized,
 {
     let templates = input.templates();
-    let summary = summarize(model, estimator, &templates, &input.messages()).await?;
+    let summary = summarize(model, estimator, &templates, input.messages()).await?;
     output.set_summary(summary.message);
     output.set_usage(summary.usage);
     Ok(())
 }
 
 impl CompactionInput for Vec<Message> {
-    fn messages(&self) -> Vec<Message> {
-        self.clone()
+    fn messages(&self) -> &[Message] {
+        self
     }
 }

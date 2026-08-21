@@ -201,7 +201,12 @@ function isValidLanguageSetting(value: unknown): value is Settings['language'] {
   return typeof value === 'string' && validLanguageSettings.has(value as Settings['language']);
 }
 
+let cachedSettings: Settings | null = null;
+
 function getSettings(): Settings {
+  if (cachedSettings) {
+    return cachedSettings;
+  }
   if (fsSync.existsSync(SETTINGS_FILE)) {
     let stored: Partial<Settings>;
     try {
@@ -209,9 +214,10 @@ function getSettings(): Settings {
       stored = JSON.parse(data) as Partial<Settings>;
     } catch (err) {
       console.error('Failed to read settings.json, using defaults:', err);
-      return defaultSettings;
+      cachedSettings = defaultSettings;
+      return cachedSettings;
     }
-    return {
+    cachedSettings = {
       ...defaultSettings,
       ...stored,
       externalGoosed: {
@@ -223,14 +229,17 @@ function getSettings(): Settings {
         ...(stored.keyboardShortcuts ?? {}),
       },
     };
+    return cachedSettings;
   }
-  return defaultSettings;
+  cachedSettings = defaultSettings;
+  return cachedSettings;
 }
 
 function updateSettings(modifier: (settings: Settings) => void): void {
   const settings = getSettings();
   modifier(settings);
   fsSync.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
+  cachedSettings = settings;
 }
 
 function getConfiguredGooseLocale(): string | undefined {

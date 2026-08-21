@@ -96,7 +96,7 @@ export default function AppsView() {
   const [loading, setLoading] = useState(true);
   const [deletesInProgress, setDeletesInProgress] = useState<Set<string>>(new Set());
   const chatContext = useChatContext();
-  const sessionId = chatContext?.chat.sessionId;
+  const sessionId = chatContext?.sessionId;
 
   // Load cached apps immediately on mount
   useEffect(() => {

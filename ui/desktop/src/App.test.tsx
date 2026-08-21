@@ -104,12 +104,10 @@ vi.mock('./components/ModelAndProviderContext', () => ({
 vi.mock('./contexts/ChatContext', () => ({
   ChatProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   useChatContext: () => ({
-    chat: {
-      id: 'test-id',
-      name: 'Test Chat',
-      messages: [],
-      recipe: null,
-    },
+    sessionId: 'test-id',
+    name: 'Test Chat',
+    recipe: null,
+    recipeParameterValues: null,
     setChat: vi.fn(),
     setPairChat: vi.fn(), // Keep this from HEAD
     resetChat: vi.fn(),

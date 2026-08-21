@@ -173,12 +173,22 @@ async fn load_image_bytes(source: &str, working_dir: Option<&Path>) -> Result<Ve
                 let path = url
                     .to_file_path()
                     .map_err(|_| "invalid file URL".to_string())?;
-                load_file_bytes(path)
+                tokio::task::spawn_blocking(move || load_file_bytes(path))
+                    .await
+                    .map_err(|e| format!("load task failed: {e}"))?
             }
-            _ => load_file_bytes(resolve_path(source, working_dir)),
+            _ => {
+                let path = resolve_path(source, working_dir);
+                tokio::task::spawn_blocking(move || load_file_bytes(path))
+                    .await
+                    .map_err(|e| format!("load task failed: {e}"))?
+            }
         }
     } else {
-        load_file_bytes(resolve_path(source, working_dir))
+        let path = resolve_path(source, working_dir);
+        tokio::task::spawn_blocking(move || load_file_bytes(path))
+            .await
+            .map_err(|e| format!("load task failed: {e}"))?
     }
 }
 

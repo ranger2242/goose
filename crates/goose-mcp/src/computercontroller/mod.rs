@@ -387,16 +387,34 @@ impl ComputerControllerServer {
     }
 
     #[cfg(target_os = "macos")]
-    fn ensure_peekaboo(&self) -> Result<(), ErrorData> {
+    async fn ensure_peekaboo(&self) -> Result<(), ErrorData> {
         if self.peekaboo_installed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if crate::peekaboo::is_peekaboo_installed() {
+        let installed = tokio::task::spawn_blocking(crate::peekaboo::is_peekaboo_installed)
+            .await
+            .map_err(|e| {
+                ErrorData::new(
+                    ErrorCode::INTERNAL_ERROR,
+                    format!("spawn_blocking task failed: {}", e),
+                    None,
+                )
+            })?;
+        if installed {
             self.peekaboo_installed.store(true, Ordering::Relaxed);
             return Ok(());
         }
         tracing::info!("Peekaboo not found, attempting auto-install via brew");
-        match crate::peekaboo::auto_install_peekaboo() {
+        let result = tokio::task::spawn_blocking(crate::peekaboo::auto_install_peekaboo)
+            .await
+            .map_err(|e| {
+                ErrorData::new(
+                    ErrorCode::INTERNAL_ERROR,
+                    format!("spawn_blocking task failed: {}", e),
+                    None,
+                )
+            })?;
+        match result {
             Ok(()) => {
                 self.peekaboo_installed.store(true, Ordering::Relaxed);
                 tracing::info!("Peekaboo installed successfully");
@@ -416,13 +434,13 @@ impl ComputerControllerServer {
     }
 
     #[cfg(target_os = "macos")]
-    fn run_peekaboo_cmd(&self, args: &[&str]) -> Result<String, ErrorData> {
-        let mut cmd = std::process::Command::new("peekaboo");
+    async fn run_peekaboo_cmd(&self, args: &[&str]) -> Result<String, ErrorData> {
+        let mut cmd = tokio::process::Command::new("peekaboo");
         cmd.args(args);
         if let Some(path) = merged_path() {
             cmd.env("PATH", path);
         }
-        let output = cmd.output().map_err(|e| {
+        let output = cmd.output().await.map_err(|e| {
             ErrorData::new(
                 ErrorCode::INTERNAL_ERROR,
                 format!("Failed to run peekaboo: {}", e),
@@ -452,7 +470,7 @@ impl ComputerControllerServer {
         &self,
         params: Parameters<ComputerControlParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.ensure_peekaboo()?;
+        self.ensure_peekaboo().await?;
         let params = params.0;
 
         let args = shell_words::split(&params.command).map_err(|e| {
@@ -502,7 +520,7 @@ impl ComputerControllerServer {
         }
 
         let arg_refs: Vec<&str> = full_args.iter().map(|s| s.as_str()).collect();
-        let stdout = self.run_peekaboo_cmd(&arg_refs)?;
+        let stdout = self.run_peekaboo_cmd(&arg_refs).await?;
 
         let mut contents = Vec::new();
 
@@ -526,6 +544,7 @@ impl ComputerControllerServer {
             let cap_path_str = cap_path.to_string_lossy().to_string();
             if self
                 .run_peekaboo_cmd(&["image", "--mode", "frontmost", "--path", &cap_path_str])
+                .await
                 .is_ok()
                 && cap_path.exists()
             {

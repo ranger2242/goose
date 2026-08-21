@@ -43,6 +43,7 @@ fn resolve_login_shell_path() -> Option<String> {
     use process_wrap::std::{CommandWrap, ProcessSession};
     use std::path::PathBuf;
     use std::process::Stdio;
+    use std::time::Duration;
 
     // Prefer the user's configured shell so we source the right profile files.
     // Fall back to /bin/bash (common default) then sh as last resort.
@@ -57,31 +58,39 @@ fn resolve_login_shell_path() -> Option<String> {
             }
         });
 
-    let mut cmd = CommandWrap::from(std::process::Command::new(&shell));
-    cmd.command_mut()
-        .args(["-l", "-i", "-c", "echo $PATH"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut cmd = CommandWrap::from(std::process::Command::new(&shell));
+        cmd.command_mut()
+            .args(["-l", "-i", "-c", "echo $PATH"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
 
-    // Spawn in a new session so that interactive shell job-control setup
-    // cannot steal the terminal foreground from the parent goose process.
-    cmd.wrap(ProcessSession);
+        // Spawn in a new session so that interactive shell job-control setup
+        // cannot steal the terminal foreground from the parent goose process.
+        cmd.wrap(ProcessSession);
 
-    let child = cmd.spawn().ok()?;
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
+        let result = (|| {
+            let child = cmd.spawn().ok()?;
+            let output = child.wait_with_output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
 
-    // Take the last non-empty line — interactive shells may emit
-    // extra output from profile scripts before our echo.
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().to_string())
-        .filter(|path| !path.is_empty())
+            // Take the last non-empty line — interactive shells may emit
+            // extra output from profile scripts before our echo.
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .map(|line| line.trim().to_string())
+                .filter(|path| !path.is_empty())
+        })();
+        let _ = tx.send(result);
+    });
+
+    rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
 }
 
 /// Returns the user's full login shell PATH, resolved once and cached.

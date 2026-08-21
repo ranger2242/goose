@@ -181,7 +181,16 @@ async fn execute_summarize(
     working_dir: &Path,
 ) -> Result<CallToolResult, String> {
     let gitignore = build_gitignore(working_dir);
-    let files = collect_files(&params.paths, working_dir, &params.extensions, &gitignore)?;
+    let files = {
+        let params_paths = params.paths.clone();
+        let params_extensions = params.extensions.clone();
+        let working_dir = working_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            collect_files(&params_paths, &working_dir, &params_extensions, &gitignore)
+        })
+        .await
+        .map_err(|e| format!("collect_files task failed: {}", e))?
+    }?;
 
     if files.is_empty() {
         return Err("No files found matching the specified paths and extensions.".to_string());

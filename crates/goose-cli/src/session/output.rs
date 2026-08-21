@@ -352,7 +352,7 @@ pub fn render_user_message(text: &str) {
         .size_checked()
         .map(|(_, w)| w as usize)
         .unwrap_or(80);
-    let left_width = (term_width - 1) / 2;
+    let left_width = left_pane_width();
 
     let full = format!("{}{}", prompt, text);
     let display_lines: Vec<String> = wrap_lines(&full, left_width);
@@ -883,7 +883,7 @@ fn print_tool_output_line(line: &str, is_last: bool, buf: &mut String) {
         .size_checked()
         .map(|(_, w)| w as usize)
         .unwrap_or(80);
-    let left_width = (width - 1) / 2;
+    let left_width = left_pane_width();
     let pad = " ".repeat(left_width.saturating_sub(visible_len));
     buf.push_str(&format!(
         "{}{} {}{}{}\n",
@@ -1727,7 +1727,7 @@ pub fn print_response_separator() {
         .size_checked()
         .map(|(_h, w)| w as usize)
         .unwrap_or(80);
-    let left_width = (width - 1) / 2;
+    let left_width = left_pane_width();
     let sep = "═".repeat(left_width);
     let s = format!("{}{}{}\n", "\x1b[38;2;60;60;60m", sep, "\x1b[0m");
     let _guard = STDOUT_LOCK.lock().unwrap();
@@ -1823,7 +1823,13 @@ static LEFT_BOTTOM_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 static LEFT_BOTTOM_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn push_left_bottom_line(line: String) {
-    LEFT_BOTTOM_LINES.lock().unwrap().push(line);
+    let mut lines = LEFT_BOTTOM_LINES.lock().unwrap();
+    lines.push(line);
+    let max_lines = stored_scroll_end().saturating_sub(1).max(10) * 2;
+    if lines.len() > max_lines {
+        let drain = lines.len() - max_lines;
+        lines.drain(0..drain);
+    }
     LEFT_BOTTOM_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -1833,14 +1839,11 @@ pub fn clear_left_bottom() {
 }
 
 fn left_bottom_height(total: usize) -> usize {
-    let h = total / 3;
-    h.max(3)
+    total.max(3)
 }
 
 fn left_top_end() -> usize {
-    let se = stored_scroll_end();
-    let lb = left_bottom_height(se);
-    se.saturating_sub(lb + 1)
+    1
 }
 
 pub fn update_stored_term_width() {
@@ -1918,7 +1921,7 @@ pub fn set_tool_pane_mode(on: bool) {
 }
 
 fn is_tool_pane_mode() -> bool {
-    IN_TOOL_PANE.with(|f| f.get())
+    true
 }
 
 fn strip_trailing_ansi_whitespace(s: &str) -> String {
@@ -2035,45 +2038,26 @@ fn locked_write_raw_ts(s: &str) {
 
 /// Ensure left/right margins are set before streaming text.
 pub fn ensure_left_margins() {
-    let w = STORED_TERM_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
-    if w >= 20 {
-        let left_width = (w - 1) / 2;
-        locked_print(&format!("\x1b[?69h\x1b[1;{}s", left_width));
-    } else if let Some((_, w)) = Term::stdout().size_checked() {
-        if w >= 20 {
-            let left_width = ((w as usize) - 1) / 2;
-            locked_print(&format!("\x1b[?69h\x1b[1;{}s", left_width));
-        }
-    }
+    let left_width = left_pane_width();
+    locked_print(&format!("\x1b[?69h\x1b[1;{}s", left_width));
 }
 
 fn left_margin_prefix() -> String {
-    let w = STORED_TERM_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
-    if w >= 20 {
-        let left_width = (w - 1) / 2;
-        return format!("\x1b7\x1b[?69h\x1b[1;{}s\x1b8", left_width);
-    }
-    if let Some((_, w)) = Term::stdout().size_checked() {
-        if w >= 20 {
-            let left_width = ((w as usize) - 1) / 2;
-            return format!("\x1b7\x1b[?69h\x1b[1;{}s\x1b8", left_width);
-        }
-    }
-    let left_width = (80 - 1) / 2;
+    let left_width = left_pane_width();
     format!("\x1b7\x1b[?69h\x1b[1;{}s\x1b8", left_width)
 }
 
 fn left_pane_width() -> usize {
     let w = STORED_TERM_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
     if w >= 20 {
-        return (w - 1) / 2;
+        return (w * 7) / 10;
     }
     if let Some((_, w)) = Term::stdout().size_checked() {
         if w >= 20 {
-            return ((w as usize) - 1) / 2;
+            return ((w as usize) * 7) / 10;
         }
     }
-    (80 - 1) / 2
+    (80 * 7) / 10
 }
 
 /// Count visible characters in a string, ignoring ANSI escape sequences.
@@ -4399,18 +4383,14 @@ pub fn render_left_bottom_pane() {
         return;
     }
     let left_w = left_pane_width();
-    let sep_row = se - lb_h;
-    if sep_row < 1 {
-        return;
-    }
+    let sep_row = se.saturating_sub(lb_h);
+    let start_row = if sep_row < 1 { 1 } else { sep_row + 1 };
 
     let lines = LEFT_BOTTOM_LINES.lock().unwrap();
     let total = lines.len();
     let start = if total > lb_h { total - lb_h } else { 0 };
 
     let bg = "\x1b[48;2;28;30;38m";
-    let sep_color = "\x1b[38;2;50;52;62m";
-    let label_color = "\x1b[38;2;120;125;140m";
     let reset = "\x1b[0m";
 
     let top_end = left_top_end();
@@ -4419,21 +4399,28 @@ pub fn render_left_bottom_pane() {
     let mut out = String::new();
     out.push_str("\x1b7\x1b[?69l\x1b[r");
 
-    let sep_str: String = "─".repeat(left_w.saturating_sub(7));
-    out.push_str(&format!(
-        "\x1b[{};1H{}{}{} Tools {}{}",
-        sep_row, bg, sep_color, sep_str, label_color, bg
-    ));
-    let sep_vis = sep_str.chars().count() + 7;
-    let sep_pad = left_w.saturating_sub(sep_vis);
-    if sep_pad > 0 {
-        out.push_str(&" ".repeat(sep_pad));
+    if sep_row >= 1 {
+        let sep_color = "\x1b[38;2;50;52;62m";
+        let label_color = "\x1b[38;2;120;125;140m";
+        let sep_str: String = "─".repeat(left_w.saturating_sub(7));
+        out.push_str(&format!(
+            "\x1b[{};1H{}{}{} Tools {}{}",
+            sep_row, bg, sep_color, sep_str, label_color, bg
+        ));
+        let sep_vis = sep_str.chars().count() + 7;
+        let sep_pad = left_w.saturating_sub(sep_vis);
+        if sep_pad > 0 {
+            out.push_str(&" ".repeat(sep_pad));
+        }
+        out.push_str(reset);
     }
-    out.push_str(reset);
 
     for (i, row) in (0..lb_h).enumerate() {
         let line_idx = start + i;
-        let r = sep_row + 1 + row;
+        let r = start_row + row;
+        if r > se {
+            break;
+        }
         let content = if line_idx < lines.len() {
             lines[line_idx].clone()
         } else {
@@ -4486,7 +4473,7 @@ pub fn render_right_pane() {
             return;
         }
 
-        let left_width = ((w as usize) - 1) / 2;
+        let left_width = left_pane_width();
         let right_width = (w as usize) - left_width - 1;
         let div_col = left_width + 1;
         let right_start_col = left_width + 2;
@@ -5118,7 +5105,7 @@ pub fn setup_context_bar() {
     let wrap = INPUT_WRAP_ROWS.load(std::sync::atomic::Ordering::Relaxed);
     let queued = queued_message_count();
     let scroll_end = (h as usize).saturating_sub(7 + wrap + queued);
-    let left_width = ((w as usize) - 1) / 2;
+    let left_width = left_pane_width();
     STORED_TERM_WIDTH.store(w as usize, std::sync::atomic::Ordering::Relaxed);
     STORED_TERM_HEIGHT.store(h as usize, std::sync::atomic::Ordering::Relaxed);
     STORED_SCROLL_END.store(scroll_end.max(1), std::sync::atomic::Ordering::Relaxed);
@@ -5150,7 +5137,7 @@ pub fn handle_resize() {
         }
         let h = u16::max(h, 8);
         let w = u16::max(w, 20);
-        let left_width = ((w as usize) - 1) / 2;
+        let left_width = left_pane_width();
         INPUT_WRAP_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
         PREV_QUEUED_COUNT.store(queued_message_count(), std::sync::atomic::Ordering::Relaxed);
         STORED_TERM_WIDTH.store(w as usize, std::sync::atomic::Ordering::Relaxed);
@@ -5325,7 +5312,7 @@ pub fn render_context_bar(
             + branch_part.1
             + if branch_part.1 > 0 { sep_len } else { 0 }
             + subagent_part.1;
-        let left_width = (usize::from(w) - 1) / 2;
+        let left_width = left_pane_width();
         let width = left_width;
         let total_visible = left_visible
             + right_visible
@@ -5673,7 +5660,7 @@ pub fn render_input_line(
         let prompt = format!("{}\x1b[38;2;255;206;71m›{} ", bg, bg);
         let queue_tag_visible: usize = 0;
         let queue_tag = String::new();
-        let width = (usize::from(w) - 1) / 2;
+        let width = left_pane_width();
 
         let prefix_visible = 2 + queue_tag_visible;
         let buffer_chars: Vec<char> = buffer.chars().collect();
@@ -5696,7 +5683,7 @@ pub fn render_input_line(
             let scroll_end = (h as usize).saturating_sub(7 + extra_rows + cur_queued);
             STORED_SCROLL_END.store(scroll_end.max(1), std::sync::atomic::Ordering::Relaxed);
             let top_end = left_top_end();
-            let left_w = ((w as usize) - 1) / 2;
+            let left_w = left_pane_width();
             print!(
                 "\x1b7\x1b[?69h\x1b[1;{}r\x1b[1;{}s\x1b8",
                 top_end.max(1),
@@ -5729,7 +5716,7 @@ pub fn render_input_line(
         }
 
         let mut output = String::new();
-        let right_width = (usize::from(w) - 1) / 2;
+        let right_width = (usize::from(w) - 1) - left_pane_width();
         let toolbar_bg = "\x1b[48;2;28;30;38m";
         let div_fg = "\x1b[38;2;60;60;70m";
         let right_pad = format!("{}{}", toolbar_bg, " ".repeat(right_width));

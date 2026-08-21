@@ -233,41 +233,52 @@ impl<'a> IntoIterator for &'a Conversation {
 /// Fix a conversation that we're about to send to an LLM. So the first and last
 /// messages should always be from the user.
 pub fn fix_conversation(conversation: Conversation) -> (Conversation, Vec<String>) {
-    let all_messages = conversation.messages();
+    let has_non_visible = conversation
+        .messages()
+        .iter()
+        .any(|msg| !msg.metadata.agent_visible);
 
-    // Create a shadow map: track each message as either Visible or NonVisible with its index
-    enum MessageSlot {
-        Visible(usize),      // Index into agent_visible_messages
-        NonVisible(Message), // Non-visible messages pass through unchanged
+    if !has_non_visible {
+        let msgs = conversation.into_iter().collect::<Vec<_>>();
+        let (fixed, issues) = fix_messages(msgs);
+        return (Conversation::new_unvalidated(fixed), issues);
     }
 
-    let mut agent_visible_messages = Vec::new();
-    let shadow_map: Vec<MessageSlot> = all_messages
-        .iter()
-        .map(|msg| {
-            if msg.metadata.agent_visible {
-                let idx = agent_visible_messages.len();
-                agent_visible_messages.push(msg.clone());
-                MessageSlot::Visible(idx)
-            } else {
-                MessageSlot::NonVisible(msg.clone())
-            }
-        })
-        .collect();
+    let all_messages = conversation.into_iter().collect::<Vec<_>>();
 
-    // Fix only the agent-visible messages
+    let mut visible_indices: Vec<usize> = Vec::new();
+    let mut agent_visible_messages = Vec::new();
+    for (i, msg) in all_messages.iter().enumerate() {
+        if msg.metadata.agent_visible {
+            visible_indices.push(i);
+            agent_visible_messages.push(msg.clone());
+        }
+    }
+
     let (fixed_visible, issues) = fix_messages(agent_visible_messages);
 
-    // Reconstruct using shadow map: replace Visible slots with fixed messages
-    let final_messages: Vec<Message> = shadow_map
-        .into_iter()
-        .filter_map(|slot| match slot {
-            MessageSlot::Visible(idx) => fixed_visible.get(idx).cloned(),
-            MessageSlot::NonVisible(msg) => Some(msg),
-        })
-        .collect();
-
-    (Conversation::new_unvalidated(final_messages), issues)
+    if fixed_visible.len() == visible_indices.len() {
+        let mut final_messages = all_messages;
+        for (fixed, &msg_idx) in fixed_visible.into_iter().zip(&visible_indices) {
+            final_messages[msg_idx] = fixed;
+        }
+        (Conversation::new_unvalidated(final_messages), issues)
+    } else {
+        let mut final_messages = all_messages;
+        let mut fixed_iter = fixed_visible.into_iter();
+        for &msg_idx in &visible_indices {
+            if let Some(fixed) = fixed_iter.next() {
+                final_messages[msg_idx] = fixed;
+            } else {
+                final_messages[msg_idx].content.clear();
+            }
+        }
+        let filtered: Vec<Message> = final_messages
+            .into_iter()
+            .filter(|m| !m.content.is_empty())
+            .collect();
+        (Conversation::new_unvalidated(filtered), issues)
+    }
 }
 
 fn fix_messages(messages: Vec<Message>) -> (Vec<Message>, Vec<String>) {
@@ -588,7 +599,7 @@ fn is_signed_thinking(content: &MessageContentBlock) -> bool {
 /// (direct Anthropic, Bedrock, Databricks, Vertex) in one place.
 fn dedupe_signed_thinking(messages: Vec<Message>) -> (Vec<Message>, Vec<String>) {
     let mut issues = Vec::new();
-    let mut seen: Vec<MessageContentBlock> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     let fixed_messages = messages
         .into_iter()
@@ -599,21 +610,31 @@ fn dedupe_signed_thinking(messages: Vec<Message>) -> (Vec<Message>, Vec<String>)
 
             let original_len = message.content.len();
             let mut deduped: Vec<MessageContentBlock> = Vec::with_capacity(original_len);
-            for content in &message.content {
-                let is_signed = is_signed_thinking(content);
-                if is_signed && seen.contains(content) {
-                    continue;
-                }
+            let mut modified = false;
+            for content in message.content.drain(..) {
+                let is_signed = is_signed_thinking(&content);
                 if is_signed {
-                    seen.push(content.clone());
+                    let key = match &content {
+                        MessageContentBlock::Thinking(t) => {
+                            format!("{}:{}", t.signature, t.thinking)
+                        }
+                        MessageContentBlock::RedactedThinking(t) => {
+                            format!("redacted:{}", t.data)
+                        }
+                        _ => unreachable!(),
+                    };
+                    if !seen.insert(key) {
+                        modified = true;
+                        continue;
+                    }
                 }
-                deduped.push(content.clone());
+                deduped.push(content);
             }
 
-            if deduped.len() != original_len {
+            if modified {
                 issues.push("Removed duplicate signed thinking block".to_string());
-                message.content = deduped;
             }
+            message.content = deduped;
             message
         })
         .collect();

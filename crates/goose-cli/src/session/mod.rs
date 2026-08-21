@@ -650,6 +650,11 @@ impl CliSession {
             interval.tick().await;
 
             let mut last_size = output::terminal_size();
+            let mut cached_context_limit: Option<usize> = None;
+            let mut cached_total_tokens: Option<usize> = None;
+            let mut cached_model_name: String = String::new();
+            let mut last_session_check = std::time::Instant::now() - Duration::from_secs(10);
+            let mut last_provider_check = std::time::Instant::now() - Duration::from_secs(10);
 
             loop {
                 tokio::select! {
@@ -668,17 +673,28 @@ impl CliSession {
                 }
                 output::update_stored_term_width();
 
-                let session = match session_manager.get_session(&session_id, false).await {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
+                let now = std::time::Instant::now();
+                let session_refresh_needed =
+                    now.duration_since(last_session_check) >= Duration::from_millis(500);
+                if session_refresh_needed {
+                    last_session_check = now;
+                    let session = match session_manager.get_session(&session_id, false).await {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    cached_total_tokens = Some(session.usage.total_tokens.unwrap_or(0) as usize);
+                    if let Some(mc) = &session.model_config {
+                        cached_model_name = mc.model_name.clone();
+                    }
+                }
 
-                let model_config = match session.model_config {
-                    Some(mc) => mc,
-                    None => continue,
-                };
+                let total_tokens = cached_total_tokens.unwrap_or(0);
 
-                let context_limit = {
+                let now2 = std::time::Instant::now();
+                if cached_context_limit.is_none()
+                    || now2.duration_since(last_provider_check) >= Duration::from_secs(5)
+                {
+                    last_provider_check = now2;
                     let provider_arc = {
                         let provider_guard = provider.lock().await;
                         match &*provider_guard {
@@ -686,12 +702,24 @@ impl CliSession {
                             None => continue,
                         }
                     };
-                    provider_arc
-                        .get_context_limit(&model_config)
+                    let model_config = match session_manager
+                        .get_session(&session_id, false)
                         .await
-                        .unwrap_or_else(|_| model_config.context_limit())
-                };
-                let total_tokens = session.usage.total_tokens.unwrap_or(0) as usize;
+                        .ok()
+                        .and_then(|s| s.model_config)
+                    {
+                        Some(mc) => mc,
+                        None => continue,
+                    };
+                    cached_context_limit = Some(
+                        provider_arc
+                            .get_context_limit(&model_config)
+                            .await
+                            .unwrap_or_else(|_| model_config.context_limit()),
+                    );
+                }
+
+                let context_limit = cached_context_limit.unwrap_or(0);
                 let subagent_count = active_subagents.load(std::sync::atomic::Ordering::Relaxed);
                 output::render_context_bar(
                     started_at,
@@ -700,11 +728,7 @@ impl CliSession {
                     subagent_count,
                     &response_state,
                 );
-                output::render_model_info_bar(
-                    &provider_name,
-                    &model_config.model_name,
-                    subagent_count,
-                );
+                output::render_model_info_bar(&provider_name, &cached_model_name, subagent_count);
                 output::render_right_pane();
                 output::render_left_bottom_pane();
             }

@@ -8,6 +8,7 @@ use tokio::sync::OnceCell;
 use crate::conversation::message::Message;
 
 static TOKENIZER: OnceCell<Arc<CoreBPE>> = OnceCell::const_new();
+static TOKEN_COUNTER: OnceCell<Arc<TokenCounter>> = OnceCell::const_new();
 
 const MAX_TOKEN_CACHE_SIZE: usize = 1_024;
 
@@ -212,8 +213,11 @@ async fn get_tokenizer() -> Result<Arc<CoreBPE>, String> {
         .clone())
 }
 
-pub async fn create_token_counter() -> Result<TokenCounter, String> {
-    TokenCounter::new().await
+pub async fn create_token_counter() -> Result<Arc<TokenCounter>, String> {
+    TOKEN_COUNTER
+        .get_or_try_init(|| async { TokenCounter::new().await.map(Arc::new) })
+        .await
+        .map(Arc::clone)
 }
 
 #[cfg(test)]
@@ -222,7 +226,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_token_caching() {
-        let counter = create_token_counter().await.unwrap();
+        let counter = TokenCounter::new().await.unwrap();
 
         let text = "This is a test for caching functionality";
 
@@ -240,7 +244,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_management() {
-        let counter = create_token_counter().await.unwrap();
+        let counter = TokenCounter::new().await.unwrap();
 
         counter.count_tokens("First text");
         counter.count_tokens("Second text");
@@ -278,7 +282,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_eviction_behavior() {
-        let counter = create_token_counter().await.unwrap();
+        let counter = TokenCounter::new().await.unwrap();
 
         let mut cached_texts = Vec::new();
         for i in 0..=MAX_TOKEN_CACHE_SIZE {
@@ -298,11 +302,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_cache_operations() {
-        let counter = std::sync::Arc::new(create_token_counter().await.unwrap());
+        let counter = create_token_counter().await.unwrap();
 
         let handles: Vec<_> = (0..20)
             .map(|i| {
-                let counter_clone = counter.clone();
+                let counter_clone = Arc::clone(&counter);
                 tokio::spawn(async move {
                     let text = format!("Concurrent test {}", i % 5);
                     counter_clone.count_tokens(&text)

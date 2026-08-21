@@ -186,7 +186,7 @@ export function useNavigationSessions() {
     (path: string) => {
       if (path === '/pair') {
         const sessionId =
-          currentSessionId || lastSessionIdRef.current || chatContext?.chat?.sessionId;
+          currentSessionId || lastSessionIdRef.current || chatContext?.sessionId;
         if (sessionId && sessionId.length > 0) {
           navigate(`/pair?resumeSessionId=${sessionId}`);
         } else {
@@ -196,7 +196,7 @@ export function useNavigationSessions() {
         navigate(path);
       }
     },
-    [navigate, currentSessionId, chatContext?.chat?.sessionId]
+    [navigate, currentSessionId, chatContext?.sessionId]
   );
 
   const handleSessionClick = useCallback(

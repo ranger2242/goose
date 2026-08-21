@@ -4,7 +4,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum StreamType {
     Stdin,
     Stdout,
@@ -21,7 +21,7 @@ fn handle_output_stream<R: BufRead + Send + 'static>(
         for line in reader.lines() {
             match line {
                 Ok(line) => {
-                    let _ = sender.send((stream_type.clone(), line.clone()));
+                    let _ = sender.send((stream_type, line.clone()));
 
                     if writeln!(output_writer, "{}", line).is_err() {
                         break;

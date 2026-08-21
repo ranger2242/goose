@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use crate::api_client::AuthProvider;
 
@@ -56,16 +57,16 @@ impl AuthProvider for DatabricksAuthProvider {
     async fn get_auth_header(&self) -> Result<(String, String)> {
         let token = match &self.auth {
             DatabricksAuth::Token(original) => {
-                let cached = self.token_cache.lock().unwrap().clone();
-                match cached {
-                    Some(t) => t,
+                let mut cache = self.token_cache.lock().await;
+                match cache.as_ref() {
+                    Some(t) => t.clone(),
                     None => {
                         let fresh = self
                             .token_resolver
                             .as_ref()
                             .and_then(|resolve| resolve())
                             .unwrap_or_else(|| original.clone());
-                        *self.token_cache.lock().unwrap() = Some(fresh.clone());
+                        *cache = Some(fresh.clone());
                         fresh
                     }
                 }

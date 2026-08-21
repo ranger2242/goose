@@ -172,10 +172,11 @@ impl Agent {
 
     async fn handle_compact_command(&self, session_id: &str) -> Result<Option<Message>> {
         let provider = self.provider().await?;
+        let provider_name = provider.get_name().to_string();
         if provider.manages_own_context() {
             return Err(anyhow!(context_management_unsupported_message(
                 "compact",
-                provider.get_name()
+                &provider_name
             )));
         }
 
@@ -204,6 +205,7 @@ impl Agent {
             session.schedule_id,
             &compaction.usage,
             Some(compaction.retained_context_tokens),
+            Some(&provider_name),
         )
         .await?;
 

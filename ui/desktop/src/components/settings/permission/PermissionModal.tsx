@@ -82,7 +82,7 @@ export default function PermissionModal({ extensionName, onClose }: PermissionMo
   ] as { value: ToolPermissionLevel; label: string }[];
 
   const chatContext = useChatContext();
-  const sessionId = chatContext?.chat.sessionId || '';
+  const sessionId = chatContext?.sessionId || '';
 
   const [tools, setTools] = useState<ToolListItem[]>([]);
   const [updatedPermissions, setUpdatedPermissions] = useState<Record<string, string>>({});

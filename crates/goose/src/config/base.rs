@@ -132,7 +132,7 @@ impl From<keyring::Error> for ConfigError {
 /// used to build it. When the mtimes haven't changed, the cached mapping can
 /// be reused without re-reading or re-parsing the files.
 struct CachedConfig {
-    mapping: Mapping,
+    mapping: Arc<Mapping>,
     /// `(path, mtime)` for each config file consulted. `None` mtime means the
     /// file did not exist; if it appears later, the cache is invalidated.
     file_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
@@ -513,8 +513,10 @@ impl Config {
     }
 
     fn load(&self) -> Result<Mapping, ConfigError> {
-        // Collect current mtimes for all config paths. Files that don't exist
-        // are recorded as `None` so a later appearance invalidates the cache.
+        Ok(self.load_cached()?.as_ref().clone())
+    }
+
+    fn load_cached(&self) -> Result<Arc<Mapping>, ConfigError> {
         let current_mtimes: Vec<(PathBuf, Option<SystemTime>)> = self
             .config_paths
             .iter()
@@ -524,8 +526,6 @@ impl Config {
             })
             .collect();
 
-        // Fast path: if the cache is valid (all mtimes match), return the
-        // cached mapping without touching the filesystem again.
         {
             let cache = self.config_cache.lock().unwrap();
             if let Some(ref cached) = *cache {
@@ -536,12 +536,11 @@ impl Config {
                         .zip(current_mtimes.iter())
                         .all(|((_, a), (_, b))| a == b);
                 if mtimes_match {
-                    return Ok(cached.mapping.clone());
+                    return Ok(Arc::clone(&cached.mapping));
                 }
             }
         }
 
-        // Cache miss: read and merge all config files from disk.
         let mut merged = Mapping::new();
 
         for path in &self.config_paths {
@@ -564,12 +563,10 @@ impl Config {
 
         crate::config::migrations::run_read_migrations(&mut merged);
 
-        // Store the freshly loaded mapping + mtimes in the cache. Another
-        // thread may have loaded concurrently; the last writer wins, which is
-        // fine since the result is deterministic for the same file contents.
+        let merged = Arc::new(merged);
         let mut cache = self.config_cache.lock().unwrap();
         *cache = Some(CachedConfig {
-            mapping: merged.clone(),
+            mapping: Arc::clone(&merged),
             file_mtimes: current_mtimes,
         });
 
@@ -798,7 +795,7 @@ impl Config {
             return Ok(serde_json::from_value(value)?);
         }
 
-        let values = self.load()?;
+        let values = self.load_cached()?;
         let value = values
             .get(key)
             .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;

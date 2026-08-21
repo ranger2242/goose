@@ -281,14 +281,11 @@ fn type_name(ty: &Type) -> String {
 /// Check if a type is `serde_json::Value` (matches `Value` or `serde_json::Value`).
 fn is_json_value(ty: &Type) -> bool {
     if let Type::Path(type_path) = ty {
-        let segments: Vec<_> = type_path
-            .path
-            .segments
-            .iter()
-            .map(|s| s.ident.to_string())
-            .collect();
-        let strs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-        matches!(strs.as_slice(), ["serde_json", "Value"] | ["Value"])
+        let segments = &type_path.path.segments;
+        (segments.len() == 1 && segments[0].ident == "Value")
+            || (segments.len() == 2
+                && segments[0].ident == "serde_json"
+                && segments[1].ident == "Value")
     } else {
         false
     }

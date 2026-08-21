@@ -1,13 +1,18 @@
 use crate::config::Config;
 use rmcp::model::{CallToolResult, ContentBlock, ErrorData};
 use std::io::Write;
+use std::sync::OnceLock;
 
 const DEFAULT_LARGE_TEXT_THRESHOLD: usize = 200_000;
 
+static LARGE_TEXT_THRESHOLD: OnceLock<usize> = OnceLock::new();
+
 fn large_text_threshold() -> usize {
-    Config::global()
-        .get_param::<usize>("GOOSE_MAX_TOOL_RESPONSE_SIZE")
-        .unwrap_or(DEFAULT_LARGE_TEXT_THRESHOLD)
+    *LARGE_TEXT_THRESHOLD.get_or_init(|| {
+        Config::global()
+            .get_param::<usize>("GOOSE_MAX_TOOL_RESPONSE_SIZE")
+            .unwrap_or(DEFAULT_LARGE_TEXT_THRESHOLD)
+    })
 }
 
 /// Process tool response and handle large text content
@@ -21,37 +26,31 @@ pub fn process_tool_response(
 
             for content in result.content {
                 match content.as_text() {
-                    Some(text_content) => {
-                        // Check if text exceeds threshold
-                        if text_content.text.chars().count() > threshold {
-                            // Write to temp file
-                            match write_large_text_to_file(&text_content.text) {
-                                Ok(file_path) => {
-                                    // Create a new text content with reference to the file
-                                    let message = format!(
-                                        "The response returned from the tool call was larger ({} characters) and is stored in the file which you can use other tools to examine or search in: {}",
-                                        text_content.text.chars().count(),
-                                        file_path
-                                    );
-                                    processed_contents.push(ContentBlock::text(message));
-                                }
-                                Err(e) => {
-                                    // If file writing fails, include original content with warning
-                                    let warning = format!(
-                                        "Warning: Failed to write large response to file: {}. Showing full content instead.\n\n{}",
-                                        e,
-                                        text_content.text
-                                    );
-                                    processed_contents.push(ContentBlock::text(warning));
-                                }
+                    Some(text_content)
+                        if text_content.text.len() > threshold
+                            && text_content.text.chars().count() > threshold =>
+                    {
+                        let char_count = text_content.text.chars().count();
+                        match write_large_text_to_file(&text_content.text) {
+                            Ok(file_path) => {
+                                let message = format!(
+                                    "The response returned from the tool call was larger ({} characters) and is stored in the file which you can use other tools to examine or search in: {}",
+                                    char_count,
+                                    file_path
+                                );
+                                processed_contents.push(ContentBlock::text(message));
                             }
-                        } else {
-                            // Keep original content for smaller texts
-                            processed_contents.push(content);
+                            Err(e) => {
+                                let warning = format!(
+                                    "Warning: Failed to write large response to file: {}. Showing full content instead.\n\n{}",
+                                    e,
+                                    text_content.text
+                                );
+                                processed_contents.push(ContentBlock::text(warning));
+                            }
                         }
                     }
-                    None => {
-                        // Pass through other content types unchanged
+                    _ => {
                         processed_contents.push(content);
                     }
                 }

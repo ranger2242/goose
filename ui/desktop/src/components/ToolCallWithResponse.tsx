@@ -225,7 +225,7 @@ function McpAppWrapper({
   );
 }
 
-export default function ToolCallWithResponse({
+function ToolCallWithResponse({
   sessionId,
   isCancelledMessage,
   toolRequest,
@@ -308,6 +308,8 @@ export default function ToolCallWithResponse({
     </>
   );
 }
+
+export default React.memo(ToolCallWithResponse);
 
 interface ToolCallExpandableProps {
   label: string | React.ReactNode;

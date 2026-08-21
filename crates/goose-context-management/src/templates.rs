@@ -1,6 +1,7 @@
 use include_dir::{include_dir, Dir};
 use minijinja::{Environment, Error as MiniJinjaError, Value as MJValue};
 use serde::Serialize;
+use std::sync::OnceLock;
 
 static PROMPTS: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/prompts");
 
@@ -46,14 +47,18 @@ fn code_fence(code: String) -> String {
     format!("{fence}\n{}\n{fence}", code.trim_end_matches('\n'))
 }
 
+fn env() -> &'static Environment<'static> {
+    static ENV: OnceLock<Environment<'static>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut env = Environment::new();
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.add_filter("code_fence", code_fence);
+        env
+    })
+}
+
 pub fn render<T: Serialize>(template: &str, context: &T) -> Result<String, MiniJinjaError> {
-    let mut env = Environment::new();
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
-    env.add_filter("code_fence", code_fence);
-    env.add_template("template", template)?;
-    let rendered = env
-        .get_template("template")?
-        .render(MJValue::from_serialize(context))?;
+    let rendered = env().render_str(template, MJValue::from_serialize(context))?;
     Ok(rendered.trim().to_string())
 }

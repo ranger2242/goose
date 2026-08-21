@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router';
 import BaseChat from './BaseChat';
 import { ChatType } from '../types/chat';
@@ -27,13 +27,12 @@ export default function ChatSessionsContainer({
   const [searchParams] = useSearchParams();
   const currentSessionId = searchParams.get('resumeSessionId') ?? undefined;
 
-  // Build the list of sessions to render
-  let sessionsToRender = activeSessions;
-
-  // If we have a currentSessionId that's not in activeSessions, add it (handles page refresh)
-  if (currentSessionId && !activeSessions.some((s) => s.sessionId === currentSessionId)) {
-    sessionsToRender = [...activeSessions, { sessionId: currentSessionId }];
-  }
+  const sessionsToRender = useMemo(() => {
+    if (currentSessionId && !activeSessions.some((s) => s.sessionId === currentSessionId)) {
+      return [...activeSessions, { sessionId: currentSessionId }];
+    }
+    return activeSessions;
+  }, [activeSessions, currentSessionId]);
 
   const sessionIdsRef = useRef<string[]>([]);
   sessionIdsRef.current = sessionsToRender.map((session) => session.sessionId);

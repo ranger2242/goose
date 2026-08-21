@@ -9,7 +9,10 @@ use crate::agents::mcp_client::{Error, McpClientTrait};
 use crate::agents::ToolCallContext;
 use anyhow::Result;
 use async_trait::async_trait;
-use edit::{EditTools, FileEditParams, FileReadParams, FileWriteParams};
+use edit::{
+    EditTools, FileEditParams, FileReadMultipleParams, FileReadParams, FileWriteParams,
+    ScratchpadReadParams, ScratchpadWriteParams,
+};
 use image::{ImageReadParams, ImageTool};
 use indoc::indoc;
 use rmcp::model::{
@@ -90,8 +93,31 @@ fn terminal_width() -> Option<usize> {
         .filter(|&w| w > 0)
 }
 
+fn terminal_height() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut winsize = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let fd = std::io::stdout().as_raw_fd();
+        unsafe {
+            if libc::ioctl(fd, libc::TIOCGWINSZ, &mut winsize) == 0 && winsize.ws_row > 0 {
+                return Some(winsize.ws_row as usize);
+            }
+        }
+    }
+    std::env::var("LINES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&h| h > 0)
+}
+
 fn ask_user_question(params: AskUserQuestionParams) -> CallToolResult {
-    use std::io::{BufRead, IsTerminal, Read, Write};
+    use std::io::{IsTerminal, Write};
 
     if !std::io::stdin().is_terminal() {
         return CallToolResult::success(vec![visible_text(
@@ -107,6 +133,7 @@ fn ask_user_question(params: AskUserQuestionParams) -> CallToolResult {
     let bg = "\x1b[48;2;42;44;52m";
 
     let term_w = terminal_width().unwrap_or(80);
+    let term_h = terminal_height().unwrap_or(24);
     let left_w = (term_w - 1) / 2;
     let margin = format!("\x1b7\x1b[?69h\x1b[1;{}s\x1b8", left_w);
 
@@ -138,6 +165,21 @@ fn ask_user_question(params: AskUserQuestionParams) -> CallToolResult {
         result
     };
 
+    let option_count = params.options.len();
+    let total_lines = option_count + 3;
+
+    let scroll_end = term_h.saturating_sub(7);
+    let lb_height = (scroll_end / 3).max(3);
+    let top_end = scroll_end.saturating_sub(lb_height + 1);
+    let start_row = top_end.saturating_sub(total_lines).max(1);
+
+    let _ = write!(
+        std::io::stdout(),
+        "\x1b7\x1b[?69l\x1b[r\x1b[{};1H",
+        start_row
+    );
+    let _ = std::io::stdout().flush();
+
     let question_text = wrap_text(&params.question, left_w.saturating_sub(4));
     let question_pad = left_w.saturating_sub(question_text.chars().count() + 4);
     let _ = write!(
@@ -152,7 +194,6 @@ fn ask_user_question(params: AskUserQuestionParams) -> CallToolResult {
     );
     let _ = std::io::stdout().flush();
 
-    let option_count = params.options.len();
     for (i, opt) in params.options.iter().enumerate() {
         let num = format!("{}", i + 1);
         let opt_text = wrap_text(opt, left_w.saturating_sub(6));
@@ -265,6 +306,14 @@ fn ask_user_question(params: AskUserQuestionParams) -> CallToolResult {
     }
     let _ = std::io::stdout().flush();
 
+    let _ = write!(
+        std::io::stdout(),
+        "\x1b8\x1b[?69h\x1b[1;{}r\x1b[1;{}s",
+        top_end.max(1),
+        left_w
+    );
+    let _ = std::io::stdout().flush();
+
     if response.is_empty() {
         let nr_pad = " ".repeat(left_w.saturating_sub(14));
         let _ = std::io::stdout()
@@ -323,6 +372,19 @@ fn developer_instructions() -> &'static str {
             content. Then use cat or sed to gather the context you need, always reading before editing.
             Use write and edit to efficiently make changes. Test and verify as appropriate.
 
+            When you need to read multiple files (e.g. for a code review), use read_multiple instead
+            of separate read calls. This is far more efficient for your context window. You can use
+            headers_only=true to survey file sizes first, then read the ones you need with
+            max_lines_per_file to limit large files.
+
+            When working on a large task that spans many files (e.g. a codebase review), use
+            scratchpad_write to persist your findings and progress to disk. This survives context
+            compaction — if your context is compacted, use scratchpad_read to recover your notes
+            instead of re-reading all the files. A good pattern is:
+            1. scratchpad_write key='file_index' with the list of files to review
+            2. After reviewing each file, scratchpad_write key='findings' append=true with findings
+            3. If context is compacted, scratchpad_read key='findings' to recover your work
+
             When running Python scripts or commands, always use `python3` instead of `python`.
 
             When you need to ask the user a question or need them to make a decision, use the
@@ -375,6 +437,50 @@ impl DeveloperClient {
             )
             .annotate(ToolAnnotations::from_raw(
                 Some("Read".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
+            Tool::new(
+                "read_multiple".to_string(),
+                "Read multiple files in a single call. Much more efficient than separate read calls \
+                 when you need to review several files. Each file is prefixed with a header showing \
+                 path and line count. Use headers_only=true to survey file sizes without loading \
+                 content. Use max_lines_per_file to limit large files. Output is capped at 100KB \
+                 total to protect context window.".to_string(),
+                Self::schema::<FileReadMultipleParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Read Multiple".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
+            Tool::new(
+                "scratchpad_write".to_string(),
+                "Persist a note to disk under a key. Notes survive context compaction, so you can \
+                 record findings, file indexes, or task progress and retrieve them later without \
+                 re-reading files. Use append=true to add to an existing note. Notes are stored in \
+                 .goose/scratchpad/ in the working directory.".to_string(),
+                Self::schema::<ScratchpadWriteParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Scratchpad Write".to_string()),
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
+            )),
+            Tool::new(
+                "scratchpad_read".to_string(),
+                "Read a persisted note by key, or list all note keys if no key is provided. \
+                 Use this after context compaction to recover your findings and task progress.".to_string(),
+                Self::schema::<ScratchpadReadParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Scratchpad Read".to_string()),
                 Some(true),
                 Some(false),
                 Some(true),
@@ -495,6 +601,30 @@ impl McpClientTrait for DeveloperClient {
                     "Error: {error}"
                 ))])),
             },
+            "read_multiple" => match Self::parse_args::<FileReadMultipleParams>(arguments) {
+                Ok(params) => Ok(self
+                    .edit_tools
+                    .file_read_multiple_with_cwd(params, working_dir)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
+            "scratchpad_write" => match Self::parse_args::<ScratchpadWriteParams>(arguments) {
+                Ok(params) => Ok(self
+                    .edit_tools
+                    .scratchpad_write_with_cwd(params, working_dir)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
+            "scratchpad_read" => match Self::parse_args::<ScratchpadReadParams>(arguments) {
+                Ok(params) => Ok(self
+                    .edit_tools
+                    .scratchpad_read_with_cwd(params, working_dir)),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
             "shell" => match Self::parse_args::<ShellParams>(arguments) {
                 Ok(params) => Ok(self
                     .shell_tool
@@ -571,6 +701,9 @@ mod tests {
             names,
             vec![
                 "read",
+                "read_multiple",
+                "scratchpad_write",
+                "scratchpad_read",
                 "write",
                 "edit",
                 "shell",

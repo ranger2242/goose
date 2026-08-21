@@ -1,0 +1,13 @@
+# Add this to ~/.config/goose/config.yaml under extensions:
+#
+# extensions:
+#   code-reviewer:
+#     name: "Code Reviewer"
+#     cmd: python3
+#     args: ["/home/ranger2242/goose/mcp-servers/code-reviewer/server.py"]
+#     enabled: true
+#     type: stdio
+#     timeout: 60
+#
+# Or use the CLI:
+#   goose session --with-extension "python3 /home/ranger2242/goose/mcp-servers/code-reviewer/server.py"

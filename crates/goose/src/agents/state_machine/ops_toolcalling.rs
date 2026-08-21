@@ -29,33 +29,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing_futures::Instrument;
 
-#[derive(Clone, Copy)]
-enum ToolCategory {
-    Shell,
-    Read,
-    Write,
-    Other,
-}
-
-fn categorize_tool(tool_name: &str) -> ToolCategory {
-    match tool_name.rsplit("__").next().unwrap_or(tool_name) {
-        "shell" | "bash" | "exec" | "run" => ToolCategory::Shell,
-        "read" | "view" | "cat" | "read_file" => ToolCategory::Read,
-        "write" | "edit" | "patch" | "write_file" | "edit_file" => ToolCategory::Write,
-        _ => ToolCategory::Other,
-    }
-}
-
-fn string_argument(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
-    let arguments = input.as_object()?;
-    keys.iter().find_map(|key| {
-        arguments
-            .get(*key)
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
-}
+use crate::agents::tool_category::{
+    categorize_tool, extract_string_arg as string_argument, ToolCategory,
+};
 
 fn platform_notification(result: &CallToolResult) -> Option<rmcp::model::ServerNotification> {
     let notification = result.meta.as_ref()?.0.get("platform_notification")?;
@@ -773,6 +749,10 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation<'_> {
         let mut combined = futures::stream::select_all(tool_streams);
         let mut response = Message::user();
         let mut effects = Vec::new();
+        let request_metadata: std::collections::HashMap<&str, _> = requests
+            .iter()
+            .filter_map(|r| r.metadata.as_ref().map(|m| (r.id.as_str(), m)))
+            .collect();
         for (request, disposition) in &pending {
             match disposition {
                 ToolDisposition::Execute => {}
@@ -819,10 +799,7 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation<'_> {
                                     .await;
                                 }
                             }
-                            let metadata = requests
-                                .iter()
-                                .find(|r| r.id == request_id)
-                                .and_then(|r| r.metadata.as_ref());
+                            let metadata = request_metadata.get(request_id.as_str()).copied();
                             response.add_tool_response_with_metadata(request_id, output, metadata);
                         }
                         ToolStreamItem::Message(msg) => {

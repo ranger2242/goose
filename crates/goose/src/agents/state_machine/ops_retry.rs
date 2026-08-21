@@ -3,6 +3,7 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use std::time::Duration;
+use tracing::{info, warn};
 
 use crate::agents::retry::{
     execute_on_failure_command_with_timeout, execute_success_checks_with_timeout,
@@ -12,13 +13,23 @@ use crate::agents::state_machine::{
     Emitter, GooseEffect, Operation, OperationResult, SlashCommand,
 };
 use crate::agents::types::RetryConfig;
-use crate::conversation::message::{Message, MessageErrorKind, SystemNotificationType};
+use crate::conversation::message::{
+    Message, MessageContent, MessageErrorKind, SystemNotificationType,
+};
 use crate::conversation::Conversation;
 use crate::session::Session;
 use tokio::sync::Mutex;
 
 pub(super) const NUDGED: &str = "nudged";
 pub(super) const ATTEMPTS: &str = "attempts";
+pub(super) const OUTPUT_TOKEN_CONTINUATIONS: &str = "output_token_continuations";
+pub(super) const TEXT_ONLY_NUDGES: &str = "text_only_nudges";
+
+const MAX_OUTPUT_TOKEN_CONTINUATIONS: u32 = 5;
+const MAX_TEXT_ONLY_NUDGES: u32 = 3;
+const OUTPUT_TOKEN_LIMIT_CONTINUATION_MESSAGE: &str =
+    "Your previous response was cut off because it reached the output token limit. Continue exactly from where you left off, without repeating any previous content.";
+const TOOL_NUDGE_MESSAGE: &str = "You produced text without calling any tools. Stop describing what you plan to do and call the tools now. Use read_text_file to read files, edit to modify files, shell to run commands, and search_files to search. Do not write another plan — execute it by calling tools.";
 
 fn retry_error(error: &str) -> Message {
     Message::assistant().with_error(
@@ -78,6 +89,24 @@ impl<'a> RetryOperation<'a> {
             .first()
             .and_then(|message| self.message_meta(message, ATTEMPTS))
             .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32
+    }
+
+    fn output_token_continuations(&self, messages: &[Message]) -> u32 {
+        messages
+            .iter()
+            .filter_map(|message| self.message_meta(message, OUTPUT_TOKEN_CONTINUATIONS))
+            .filter_map(|value| value.as_u64())
+            .max()
+            .unwrap_or(0) as u32
+    }
+
+    fn text_only_nudges(&self, messages: &[Message]) -> u32 {
+        messages
+            .iter()
+            .filter_map(|message| self.message_meta(message, TEXT_ONLY_NUDGES))
+            .filter_map(|value| value.as_u64())
+            .max()
             .unwrap_or(0) as u32
     }
 }
@@ -184,6 +213,58 @@ impl Operation<Session, GooseEffect> for RetryOperation<'_> {
         let messages = messages_since_kickoff(conversation)?;
         if !ends_turn(messages) {
             return not_applicable();
+        }
+
+        if let Some(last) = messages.last() {
+            if last.metadata.output_token_limit_reached {
+                let count = self.output_token_continuations(messages);
+                if count < MAX_OUTPUT_TOKEN_CONTINUATIONS {
+                    info!(
+                        "Output token limit reached, sending continuation {}/{}",
+                        count + 1,
+                        MAX_OUTPUT_TOKEN_CONTINUATIONS
+                    );
+                    let mut message = Message::user()
+                        .with_text(OUTPUT_TOKEN_LIMIT_CONTINUATION_MESSAGE)
+                        .with_visibility(false, true);
+                    self.set_message_meta(
+                        &mut message,
+                        OUTPUT_TOKEN_CONTINUATIONS,
+                        serde_json::json!(count + 1),
+                    );
+                    return applied([message.into()]);
+                } else {
+                    warn!(
+                        "Output token limit reached but max continuations ({}) exhausted",
+                        MAX_OUTPUT_TOKEN_CONTINUATIONS
+                    );
+                }
+            }
+        }
+
+        let text_nudges = self.text_only_nudges(messages);
+        if text_nudges < MAX_TEXT_ONLY_NUDGES {
+            let has_text = messages.last().is_some_and(|m| {
+                m.content
+                    .iter()
+                    .any(|c| matches!(c, MessageContent::Text(t) if !t.text.is_empty()))
+            });
+            if has_text {
+                info!(
+                    "Assistant produced text-only response, sending tool nudge {}/{}",
+                    text_nudges + 1,
+                    MAX_TEXT_ONLY_NUDGES
+                );
+                let mut message = Message::user()
+                    .with_text(TOOL_NUDGE_MESSAGE)
+                    .with_visibility(false, true);
+                self.set_message_meta(
+                    &mut message,
+                    TEXT_ONLY_NUDGES,
+                    serde_json::json!(text_nudges + 1),
+                );
+                return applied([message.into()]);
+            }
         }
 
         if !self.goal_was_nudged(messages) {

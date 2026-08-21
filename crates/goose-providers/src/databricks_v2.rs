@@ -8,9 +8,10 @@ use futures::TryStreamExt;
 use serde::Serialize;
 use serde_json::Value;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::pin;
+use tokio::sync::Mutex;
 use tokio_util::io::StreamReader;
 
 use crate::api_client::{ApiClient, AuthMethod, TlsConfig};
@@ -342,7 +343,7 @@ impl Provider for DatabricksV2Provider {
         if let Some(refresh_hook) = &self.refresh_hook {
             refresh_hook();
         }
-        *self.token_cache.lock().unwrap() = None;
+        *self.token_cache.lock().await = None;
         Ok(())
     }
 

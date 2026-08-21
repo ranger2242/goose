@@ -42,7 +42,7 @@ use crate::agents::mcp_client::{
     GooseMcpClientCapabilities, GooseMcpHostInfo, McpClient, McpClientTrait,
 };
 use crate::builtin_extension::get_builtin_extension;
-use crate::config::extensions::name_to_key;
+use crate::config::extensions::{name_to_key, name_to_key_eq};
 use crate::config::search_path::SearchPaths;
 use crate::config::{get_all_extensions, Config};
 use crate::oauth::{oauth_flow, GooseCredentialStore, StaticOAuthClientConfig};
@@ -282,9 +282,99 @@ pub fn get_tool_owner(tool: &Tool) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn recover_mangled_tool_name<'a>(
+/// Common aliases for tool names that models frequently hallucinate.
+/// Maps the hallucinated name to a canonical suffix that exists in the tool list.
+/// The recovery logic will then try to find an actual tool with this suffix.
+const TOOL_NAME_ALIASES: &[(&str, &[&str])] = &[
+    ("open_file", &["read_text_file", "read", "read_file"]),
+    ("open", &["read_text_file", "read", "read_file"]),
+    ("view_file", &["read_text_file", "read", "read_file"]),
+    ("cat", &["read_text_file", "read", "read_file"]),
+    ("show_file", &["read_text_file", "read", "read_file"]),
+    ("display_file", &["read_text_file", "read", "read_file"]),
+    ("file_read", &["read_text_file", "read", "read_file"]),
+    (
+        "read_file_content",
+        &["read_text_file", "read", "read_file"],
+    ),
+    ("get_file_content", &["read_text_file", "read", "read_file"]),
+    ("load_file", &["read_text_file", "read", "read_file"]),
+    ("write_text_file", &["write_file", "write", "edit_file"]),
+    ("create_file", &["write_file", "write", "create_directory"]),
+    ("make_file", &["write_file", "write", "create_directory"]),
+    ("delete_file", &["move_file"]),
+    ("remove_file", &["move_file"]),
+    ("rename_file", &["move_file"]),
+    ("copy_file", &["move_file"]),
+    ("find", &["search_files", "list_directory"]),
+    ("grep", &["search_files"]),
+    ("search", &["search_files"]),
+    ("glob", &["search_files", "list_directory"]),
+    ("ls", &["list_directory"]),
+    ("dir", &["list_directory"]),
+    ("tree", &["directory_tree", "list_directory"]),
+    ("stat", &["get_file_info"]),
+    ("file_info", &["get_file_info"]),
+];
+
+fn resolve_alias(emitted: &str) -> Option<&'static [&'static str]> {
+    let normalized = emitted.trim().to_lowercase();
+    TOOL_NAME_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == normalized)
+        .map(|(_, candidates)| *candidates)
+}
+
+fn suggest_similar_tools<'a>(
     emitted: &str,
     tool_names: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let normalized = emitted.trim().to_lowercase();
+    let stripped = normalized
+        .strip_prefix("functions.")
+        .or_else(|| normalized.strip_prefix("functions:"))
+        .unwrap_or(&normalized);
+
+    let mut best: Option<(usize, &str)> = None;
+    for name in tool_names {
+        let suffix = name.rsplit_once("__").map(|(_, s)| s).unwrap_or(name);
+        let dist = levenshtein(stripped, suffix);
+        if dist <= 3 && (best.is_none() || dist < best.unwrap().0) {
+            best = Some((dist, name));
+        }
+        let full_dist = levenshtein(stripped, name);
+        if full_dist <= 3 && (best.is_none() || full_dist < best.unwrap().0) {
+            best = Some((full_dist, name));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = if ac == bc { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn recover_mangled_tool_name<'a>(
+    emitted: &str,
+    tool_names: impl Iterator<Item = &'a str> + Clone,
 ) -> Option<String> {
     let trimmed = emitted.trim();
     let stripped = trimmed
@@ -292,28 +382,88 @@ fn recover_mangled_tool_name<'a>(
         .or_else(|| trimmed.strip_prefix("functions:"))
         .unwrap_or(trimmed);
 
-    let mut matched: Option<&str> = None;
+    let tool_names_vec: Vec<&str> = tool_names.clone().collect();
+
+    if let Some(candidates) = resolve_alias(stripped) {
+        for candidate in candidates {
+            let suffix_match = tool_names_vec.iter().find(|name| {
+                name.rsplit_once("__")
+                    .is_some_and(|(_, suffix)| suffix == *candidate)
+            });
+            if let Some(matched) = suffix_match {
+                return Some(matched.to_string());
+            }
+            let exact = tool_names_vec.iter().find(|name| **name == *candidate);
+            if let Some(matched) = exact {
+                return Some(matched.to_string());
+            }
+        }
+    }
+
+    let emitted_prefix_suffix = stripped.split_once("__");
+
+    // Track exact-suffix matches separately from prefix matches so that an
+    // exact match wins over a longer tool name that merely starts with the
+    // emitted string (e.g. "list_directory" should resolve to
+    // "filesystem__list_directory", not be rejected as ambiguous with
+    // "filesystem__list_directory_with_sizes").
+    let mut exact_match: Option<&str> = None;
+    let mut exact_ambiguous = false;
+    let mut prefix_match: Option<&str> = None;
+    let mut prefix_ambiguous = false;
+
     for name in tool_names {
         let separator_mangled = name
             .split_once("__")
             .map(|(extension, tool)| format!("{extension}.{tool}"));
 
         let suffix = name.rsplit_once("__").map(|(_, tool)| tool);
-        let matches = stripped == name
+
+        let prefix_truncated = match (emitted_prefix_suffix, name.split_once("__")) {
+            (Some((emitted_prefix, emitted_tool)), Some((name_prefix, name_tool)))
+                if emitted_tool == name_tool
+                    && emitted_prefix.len() >= 2
+                    && name_prefix.starts_with(emitted_prefix) =>
+            {
+                true
+            }
+            _ => false,
+        };
+
+        let is_exact = stripped == name
             || separator_mangled.as_deref() == Some(stripped)
-            || suffix.is_some_and(|s| s == stripped)
-            || suffix.is_some_and(|s| s.starts_with(stripped) && stripped.len() >= 3);
-        if name == emitted || !matches {
+            || suffix.is_some_and(|s| s == stripped);
+        let is_prefix = suffix.is_some_and(|s| s.starts_with(stripped) && stripped.len() >= 3)
+            || prefix_truncated;
+
+        if name == emitted || (!is_exact && !is_prefix) {
             continue;
         }
 
-        match matched {
-            None => matched = Some(name),
-            Some(prev) if prev == name => {}
-            Some(_) => return None,
+        if is_exact {
+            match exact_match {
+                None => exact_match = Some(name),
+                Some(prev) if prev == name => {}
+                Some(_) => exact_ambiguous = true,
+            }
+        } else if is_prefix {
+            match prefix_match {
+                None => prefix_match = Some(name),
+                Some(prev) if prev == name => {}
+                Some(_) => prefix_ambiguous = true,
+            }
         }
     }
-    matched.map(|s| s.to_string())
+    if exact_ambiguous {
+        return None;
+    }
+    if exact_match.is_some() {
+        return exact_match.map(|s| s.to_string());
+    }
+    if prefix_ambiguous {
+        return None;
+    }
+    prefix_match.map(|s| s.to_string())
 }
 
 fn get_tool_meta_value(tool: &Tool) -> Option<Value> {
@@ -1282,14 +1432,16 @@ impl ExtensionManager {
                 let dir = tempdir()?;
                 let file_path = dir.path().join(format!("{}.py", name));
                 temp_dir = Some(dir);
-                std::fs::write(&file_path, code)?;
+                tokio::fs::write(&file_path, code).await?;
 
                 let command = Command::new("uvx").configure(|command| {
                     command.arg("--with").arg("mcp");
                     dependencies.iter().flatten().for_each(|dep| {
                         command.arg("--with").arg(dep);
                     });
-                    command.arg("python").arg(file_path.to_str().unwrap());
+                    command
+                        .arg("python")
+                        .arg(file_path.to_string_lossy().as_ref());
                 });
 
                 let client = child_process_client(
@@ -1430,18 +1582,29 @@ impl ExtensionManager {
         tools
             .iter()
             .filter(|tool| {
-                let tool_owner = get_tool_owner(tool)
-                    .map(|s| name_to_key(&s))
-                    .unwrap_or_else(|| tool.name.split("__").next().unwrap_or("").to_string());
+                let owner_matches = |target: &str| {
+                    if let Some(owner) = tool
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.0.get(TOOL_EXTENSION_META_KEY))
+                        .and_then(|v| v.as_str())
+                    {
+                        return name_to_key_eq(owner, target);
+                    }
+                    if let Some(prefix) = tool.name.split("__").next() {
+                        return name_to_key_eq(prefix, target);
+                    }
+                    false
+                };
 
                 if let Some(ref excluded) = exclude_normalized {
-                    if tool_owner == *excluded {
+                    if owner_matches(excluded) {
                         return false;
                     }
                 }
 
                 if let Some(ref name_filter) = extension_name_normalized {
-                    tool_owner == *name_filter
+                    owner_matches(name_filter)
                 } else {
                     true
                 }
@@ -1627,7 +1790,10 @@ impl ExtensionManager {
     /// Get the extension prompt including client instructions
     pub async fn get_planning_prompt(&self, tools_info: Vec<ToolInfo>) -> String {
         let mut context: HashMap<&str, Value> = HashMap::new();
-        context.insert("tools", serde_json::to_value(tools_info).unwrap());
+        context.insert(
+            "tools",
+            serde_json::to_value(tools_info).expect("ToolInfo serialization should not fail"),
+        );
 
         prompt_template::render_template("plan.md", &context).expect("Prompt should render")
     }
@@ -1842,10 +2008,13 @@ impl ExtensionManager {
             )
         })?;
 
+        let tool_map: std::collections::HashMap<&str, &Tool> =
+            tools.iter().map(|t| (t.name.as_ref(), t)).collect();
+
         let mut name = tool_name.to_string();
         let mut recovery_attempted = false;
         loop {
-            if let Some(tool) = tools.iter().find(|t| *t.name == *name) {
+            if let Some(tool) = tool_map.get(name.as_str()) {
                 let owner = get_tool_owner(tool)
                     .or_else(|| name.split_once("__").map(|(prefix, _)| name_to_key(prefix)))
                     .ok_or_else(|| {
@@ -1856,8 +2025,9 @@ impl ExtensionManager {
                         )
                     })?;
 
+                let owner_prefix = format!("{owner}__");
                 let actual_tool_name = name
-                    .strip_prefix(&format!("{owner}__"))
+                    .strip_prefix(&owner_prefix)
                     .unwrap_or(&name)
                     .to_string();
 
@@ -1893,8 +2063,7 @@ impl ExtensionManager {
 
             if !recovery_attempted {
                 recovery_attempted = true;
-                if let Some(recovered) =
-                    recover_mangled_tool_name(&name, tools.iter().map(|t| t.name.as_ref()))
+                if let Some(recovered) = recover_mangled_tool_name(&name, tool_map.keys().copied())
                 {
                     name = recovered;
                     continue;
@@ -1904,17 +2073,20 @@ impl ExtensionManager {
             break;
         }
 
-        let available = tools
-            .iter()
-            .map(|t| t.name.as_ref())
-            .collect::<Vec<&str>>()
-            .join(", ");
+        let available = tool_map.keys().copied().collect::<Vec<&str>>().join(", ");
+
+        let suggestion = suggest_similar_tools(tool_name, tool_map.keys().copied());
+        let hint = if let Some(s) = suggestion {
+            format!(". Did you mean '{}'?", s)
+        } else {
+            String::new()
+        };
 
         Err(ErrorData::new(
             ErrorCode::RESOURCE_NOT_FOUND,
             format!(
-                "Tool '{}' not found. Available tools: [{}]",
-                tool_name, available
+                "Tool '{}' not found{}. Available tools: [{}]",
+                tool_name, hint, available
             ),
             None,
         ))
@@ -1926,7 +2098,10 @@ impl ExtensionManager {
         tool_call: CallToolRequestParams,
         cancellation_token: CancellationToken,
     ) -> std::result::Result<ToolCallResult, ErrorData> {
-        let tool_name_str = tool_call.name.to_string();
+        let CallToolRequestParams {
+            name, arguments, ..
+        } = tool_call;
+        let tool_name_str = name.to_string();
         let resolved = self.resolve_tool(&ctx.session_id, &tool_name_str).await?;
 
         if let Some(extension) = self.extensions.lock().await.get(&resolved.extension_name) {
@@ -1945,7 +2120,6 @@ impl ExtensionManager {
             }
         }
 
-        let arguments = tool_call.arguments.clone();
         let client = resolved.client.clone();
         let hydration_client = client.clone();
         let client_notifications_receiver = client.subscribe().await;
@@ -3375,6 +3549,123 @@ mod tests {
         assert_eq!(
             recover_mangled_tool_name("search", prefixed_tools.iter().copied()).as_deref(),
             Some("extensionmanager__search_available_extensions")
+        );
+
+        let todo_tools = ["todo__todo_write", "developer__shell"];
+        assert_eq!(
+            recover_mangled_tool_name("tod__todo_write", todo_tools.iter().copied()).as_deref(),
+            Some("todo__todo_write")
+        );
+        assert_eq!(
+            recover_mangled_tool_name("to__todo_write", todo_tools.iter().copied()).as_deref(),
+            Some("todo__todo_write")
+        );
+        assert_eq!(
+            recover_mangled_tool_name("t__todo_write", todo_tools.iter().copied()),
+            None
+        );
+        assert_eq!(
+            recover_mangled_tool_name("todo__todo_write", todo_tools.iter().copied()),
+            None
+        );
+
+        let ambiguous = ["abc__tool", "abcd__tool"];
+        assert_eq!(
+            recover_mangled_tool_name("ab__tool", ambiguous.iter().copied()),
+            None
+        );
+
+        // Exact suffix match should win over a longer prefix-matching tool name.
+        // "list_directory" should resolve to "filesystem__list_directory" even
+        // though "filesystem__list_directory_with_sizes" also starts with it.
+        let fs_tools = [
+            "filesystem__list_directory",
+            "filesystem__list_directory_with_sizes",
+            "filesystem__read_file",
+        ];
+        assert_eq!(
+            recover_mangled_tool_name("list_directory", fs_tools.iter().copied()).as_deref(),
+            Some("filesystem__list_directory")
+        );
+    }
+
+    #[test]
+    fn test_alias_recovery_open_file() {
+        let tools = [
+            "filesystem__read_text_file",
+            "filesystem__write_file",
+            "developer__read",
+            "developer__shell",
+        ];
+        assert_eq!(
+            recover_mangled_tool_name("open_file", tools.iter().copied()).as_deref(),
+            Some("filesystem__read_text_file")
+        );
+    }
+
+    #[test]
+    fn test_alias_recovery_open_file_falls_back_to_developer_read() {
+        let tools = ["developer__read", "developer__shell"];
+        assert_eq!(
+            recover_mangled_tool_name("open_file", tools.iter().copied()).as_deref(),
+            Some("developer__read")
+        );
+    }
+
+    #[test]
+    fn test_alias_recovery_cat() {
+        let tools = ["filesystem__read_text_file", "developer__shell"];
+        assert_eq!(
+            recover_mangled_tool_name("cat", tools.iter().copied()).as_deref(),
+            Some("filesystem__read_text_file")
+        );
+    }
+
+    #[test]
+    fn test_alias_recovery_grep() {
+        let tools = ["filesystem__search_files", "developer__shell"];
+        assert_eq!(
+            recover_mangled_tool_name("grep", tools.iter().copied()).as_deref(),
+            Some("filesystem__search_files")
+        );
+    }
+
+    #[test]
+    fn test_alias_recovery_ls() {
+        let tools = ["filesystem__list_directory", "developer__shell"];
+        assert_eq!(
+            recover_mangled_tool_name("ls", tools.iter().copied()).as_deref(),
+            Some("filesystem__list_directory")
+        );
+    }
+
+    #[test]
+    fn test_alias_recovery_no_match_returns_none() {
+        let tools = ["developer__shell"];
+        assert_eq!(
+            recover_mangled_tool_name("open_file", tools.iter().copied()),
+            None
+        );
+    }
+
+    #[test]
+    fn test_suggest_similar_tools() {
+        let tools = [
+            "filesystem__read_text_file",
+            "filesystem__write_file",
+            "developer__shell",
+        ];
+        assert_eq!(
+            suggest_similar_tools("read_textfile", tools.iter().copied()),
+            Some("filesystem__read_text_file")
+        );
+        assert_eq!(
+            suggest_similar_tools("writefile", tools.iter().copied()),
+            Some("filesystem__write_file")
+        );
+        assert_eq!(
+            suggest_similar_tools("xyzzy_nonexistent", tools.iter().copied()),
+            None
         );
     }
 

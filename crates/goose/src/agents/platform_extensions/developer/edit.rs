@@ -25,6 +25,37 @@ pub struct FileWriteParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileReadMultipleParams {
+    /// List of file paths to read (absolute or relative to working dir).
+    pub paths: Vec<String>,
+    /// Maximum lines to read per file. If omitted, reads full files (subject to per-file cap).
+    #[serde(default)]
+    pub max_lines_per_file: Option<u32>,
+    /// When true, only return a summary header per file (path + line count) without content.
+    /// Useful for surveying many files without filling context.
+    #[serde(default)]
+    pub headers_only: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScratchpadWriteParams {
+    /// Key to store the note under (e.g. "findings", "file_index", "todo").
+    pub key: String,
+    /// The note content to persist.
+    pub content: String,
+    /// If true, append to existing note instead of replacing.
+    #[serde(default)]
+    pub append: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScratchpadReadParams {
+    /// Key to read. If omitted, returns a list of all stored keys with their sizes.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileEditParams {
     pub path: String,
     pub before: String,
@@ -59,6 +90,184 @@ impl EditTools {
             Err(error) => CallToolResult::error(vec![visible_text(format!(
                 "Failed to read {}: {}",
                 params.path, error
+            ))]),
+        }
+    }
+
+    pub fn file_read_multiple_with_cwd(
+        &self,
+        params: FileReadMultipleParams,
+        working_dir: Option<&Path>,
+    ) -> CallToolResult {
+        const DEFAULT_PER_FILE_CAP: u32 = 500;
+        const MAX_TOTAL_OUTPUT_CHARS: usize = 100_000;
+
+        let per_file_limit = params.max_lines_per_file.unwrap_or(DEFAULT_PER_FILE_CAP);
+        let mut output = String::new();
+        let mut total_chars = 0usize;
+        let mut files_read = 0u32;
+        let mut files_skipped = 0u32;
+
+        for path_str in &params.paths {
+            let path = resolve_path(path_str, working_dir);
+
+            let content = match fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(error) => {
+                    output.push_str(&format!("=== {} ===\nERROR: {}\n\n", path_str, error));
+                    files_skipped += 1;
+                    continue;
+                }
+            };
+
+            let line_count = content.lines().count();
+
+            if params.headers_only {
+                output.push_str(&format!("=== {} ({} lines) ===\n\n", path_str, line_count));
+                files_read += 1;
+                continue;
+            }
+
+            let limited = apply_line_limit(&content, None, Some(per_file_limit));
+            let display_lines = limited.lines().count();
+
+            let section = if display_lines < line_count {
+                format!(
+                    "=== {} ({} of {} lines) ===\n{}\n\n",
+                    path_str, display_lines, line_count, limited
+                )
+            } else {
+                format!(
+                    "=== {} ({} lines) ===\n{}\n\n",
+                    path_str, line_count, limited
+                )
+            };
+
+            total_chars += section.len();
+            if total_chars > MAX_TOTAL_OUTPUT_CHARS {
+                output.push_str(&format!(
+                    "... (truncated: reached {} char output limit, {} files remaining)\n",
+                    MAX_TOTAL_OUTPUT_CHARS,
+                    params.paths.len() - (files_read + files_skipped) as usize
+                ));
+                break;
+            }
+
+            output.push_str(&section);
+            files_read += 1;
+        }
+
+        let summary = format!(
+            "\n---\nRead {} file(s), skipped {}.",
+            files_read, files_skipped
+        );
+        output.push_str(&summary);
+
+        CallToolResult::success(vec![visible_text(output)])
+    }
+
+    pub fn scratchpad_write_with_cwd(
+        &self,
+        params: ScratchpadWriteParams,
+        working_dir: Option<&Path>,
+    ) -> CallToolResult {
+        let dir = scratchpad_dir(working_dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            return CallToolResult::error(vec![visible_text(format!(
+                "Failed to create scratchpad directory: {e}"
+            ))]);
+        }
+
+        let safe_key = sanitize_key(&params.key);
+        let path = dir.join(format!("{safe_key}.md"));
+
+        let result_content = if params.append {
+            match fs::read_to_string(&path) {
+                Ok(existing) => {
+                    let new_content = format!("{existing}\n{content}", content = params.content);
+                    if let Err(e) = fs::write(&path, &new_content) {
+                        return CallToolResult::error(vec![visible_text(format!(
+                            "Failed to append to scratchpad: {e}"
+                        ))]);
+                    }
+                    new_content
+                }
+                Err(_) => {
+                    if let Err(e) = fs::write(&path, &params.content) {
+                        return CallToolResult::error(vec![visible_text(format!(
+                            "Failed to write scratchpad: {e}"
+                        ))]);
+                    }
+                    params.content
+                }
+            }
+        } else {
+            if let Err(e) = fs::write(&path, &params.content) {
+                return CallToolResult::error(vec![visible_text(format!(
+                    "Failed to write scratchpad: {e}"
+                ))]);
+            }
+            params.content
+        };
+
+        let line_count = result_content.lines().count();
+        CallToolResult::success(vec![visible_text(format!(
+            "Scratchpad '{}' saved ({} lines). Use scratchpad_read to retrieve it.",
+            params.key, line_count
+        ))])
+    }
+
+    pub fn scratchpad_read_with_cwd(
+        &self,
+        params: ScratchpadReadParams,
+        working_dir: Option<&Path>,
+    ) -> CallToolResult {
+        let dir = scratchpad_dir(working_dir);
+
+        if !dir.exists() {
+            return CallToolResult::success(vec![visible_text(
+                "No scratchpad notes found.".to_string(),
+            )]);
+        }
+
+        let Some(key) = params.key else {
+            let mut entries = Vec::new();
+            if let Ok(read_dir) = fs::read_dir(&dir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e == "md") {
+                        let stem = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("?")
+                            .to_string();
+                        let lines = fs::read_to_string(&path)
+                            .map(|c| c.lines().count())
+                            .unwrap_or(0);
+                        entries.push(format!("  {stem}: {lines} lines"));
+                    }
+                }
+            }
+            entries.sort();
+            if entries.is_empty() {
+                return CallToolResult::success(vec![visible_text(
+                    "No scratchpad notes found.".to_string(),
+                )]);
+            }
+            return CallToolResult::success(vec![visible_text(format!(
+                "Scratchpad keys:\n{}",
+                entries.join("\n")
+            ))]);
+        };
+
+        let safe_key = sanitize_key(&key);
+        let path = dir.join(format!("{safe_key}.md"));
+        match fs::read_to_string(&path) {
+            Ok(content) => CallToolResult::success(vec![visible_text(format!(
+                "=== scratchpad/{key} ===\n{content}"
+            ))]),
+            Err(e) => CallToolResult::error(vec![visible_text(format!(
+                "No scratchpad note found for key '{key}': {e}"
             ))]),
         }
     }
@@ -222,6 +431,26 @@ pub fn resolve_path(path: &str, working_dir: Option<&Path>) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("."))
             .join(path)
     }
+}
+
+fn scratchpad_dir(working_dir: Option<&Path>) -> PathBuf {
+    let base = working_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(".goose").join("scratchpad")
+}
+
+fn sanitize_key(key: &str) -> String {
+    key.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 fn count_lines_before(content: &str, byte_pos: usize) -> usize {
@@ -486,6 +715,233 @@ mod tests {
             fs::read_to_string(dir.path().join("relative.txt")).unwrap(),
             "relative write"
         );
+    }
+
+    #[test]
+    fn test_file_read_multiple_full() {
+        let dir = setup();
+        let path1 = dir.path().join("a.txt");
+        let path2 = dir.path().join("b.txt");
+        fs::write(&path1, "content_a").unwrap();
+        fs::write(&path2, "content_b").unwrap();
+        let tools = EditTools::new();
+
+        let result = tools.file_read_multiple_with_cwd(
+            FileReadMultipleParams {
+                paths: vec![
+                    path1.to_string_lossy().to_string(),
+                    path2.to_string_lossy().to_string(),
+                ],
+                max_lines_per_file: None,
+                headers_only: false,
+            },
+            None,
+        );
+
+        assert!(!result.is_error.unwrap_or(false));
+        let text = extract_text(&result);
+        assert!(text.contains("=== "));
+        assert!(text.contains("content_a"));
+        assert!(text.contains("content_b"));
+        assert!(text.contains("Read 2 file(s)"));
+    }
+
+    #[test]
+    fn test_file_read_multiple_headers_only() {
+        let dir = setup();
+        let path1 = dir.path().join("a.txt");
+        fs::write(&path1, "line1\nline2\nline3").unwrap();
+        let tools = EditTools::new();
+
+        let result = tools.file_read_multiple_with_cwd(
+            FileReadMultipleParams {
+                paths: vec![path1.to_string_lossy().to_string()],
+                max_lines_per_file: None,
+                headers_only: true,
+            },
+            None,
+        );
+
+        assert!(!result.is_error.unwrap_or(false));
+        let text = extract_text(&result);
+        assert!(text.contains("3 lines"));
+        assert!(!text.contains("line1"));
+    }
+
+    #[test]
+    fn test_file_read_multiple_missing_file() {
+        let dir = setup();
+        let path1 = dir.path().join("exists.txt");
+        fs::write(&path1, "ok").unwrap();
+        let tools = EditTools::new();
+
+        let result = tools.file_read_multiple_with_cwd(
+            FileReadMultipleParams {
+                paths: vec![
+                    path1.to_string_lossy().to_string(),
+                    dir.path().join("missing.txt").to_string_lossy().to_string(),
+                ],
+                max_lines_per_file: None,
+                headers_only: false,
+            },
+            None,
+        );
+
+        assert!(!result.is_error.unwrap_or(false));
+        let text = extract_text(&result);
+        assert!(text.contains("ok"));
+        assert!(text.contains("ERROR"));
+        assert!(text.contains("skipped 1"));
+    }
+
+    #[test]
+    fn test_file_read_multiple_line_limit() {
+        let dir = setup();
+        let path = dir.path().join("big.txt");
+        fs::write(&path, "l1\nl2\nl3\nl4\nl5").unwrap();
+        let tools = EditTools::new();
+
+        let result = tools.file_read_multiple_with_cwd(
+            FileReadMultipleParams {
+                paths: vec![path.to_string_lossy().to_string()],
+                max_lines_per_file: Some(2),
+                headers_only: false,
+            },
+            None,
+        );
+
+        assert!(!result.is_error.unwrap_or(false));
+        let text = extract_text(&result);
+        assert!(text.contains("2 of 5 lines"));
+        assert!(text.contains("l1"));
+        assert!(text.contains("l2"));
+        assert!(!text.contains("l3"));
+    }
+
+    #[test]
+    fn test_scratchpad_write_and_read() {
+        let dir = setup();
+        let tools = EditTools::new();
+
+        let write_result = tools.scratchpad_write_with_cwd(
+            ScratchpadWriteParams {
+                key: "findings".to_string(),
+                content: "Found 3 issues in lcd.cpp".to_string(),
+                append: false,
+            },
+            Some(dir.path()),
+        );
+        assert!(!write_result.is_error.unwrap_or(false));
+
+        let read_result = tools.scratchpad_read_with_cwd(
+            ScratchpadReadParams {
+                key: Some("findings".to_string()),
+            },
+            Some(dir.path()),
+        );
+        assert!(!read_result.is_error.unwrap_or(false));
+        let text = extract_text(&read_result);
+        assert!(text.contains("Found 3 issues in lcd.cpp"));
+        assert!(text.contains("scratchpad/findings"));
+    }
+
+    #[test]
+    fn test_scratchpad_append() {
+        let dir = setup();
+        let tools = EditTools::new();
+
+        tools.scratchpad_write_with_cwd(
+            ScratchpadWriteParams {
+                key: "todo".to_string(),
+                content: "Fix LCD".to_string(),
+                append: false,
+            },
+            Some(dir.path()),
+        );
+
+        tools.scratchpad_write_with_cwd(
+            ScratchpadWriteParams {
+                key: "todo".to_string(),
+                content: "Fix EEPROM".to_string(),
+                append: true,
+            },
+            Some(dir.path()),
+        );
+
+        let read_result = tools.scratchpad_read_with_cwd(
+            ScratchpadReadParams {
+                key: Some("todo".to_string()),
+            },
+            Some(dir.path()),
+        );
+        let text = extract_text(&read_result);
+        assert!(text.contains("Fix LCD"));
+        assert!(text.contains("Fix EEPROM"));
+    }
+
+    #[test]
+    fn test_scratchpad_list_keys() {
+        let dir = setup();
+        let tools = EditTools::new();
+
+        tools.scratchpad_write_with_cwd(
+            ScratchpadWriteParams {
+                key: "findings".to_string(),
+                content: "issue 1".to_string(),
+                append: false,
+            },
+            Some(dir.path()),
+        );
+        tools.scratchpad_write_with_cwd(
+            ScratchpadWriteParams {
+                key: "todo".to_string(),
+                content: "task 1".to_string(),
+                append: false,
+            },
+            Some(dir.path()),
+        );
+
+        let list_result =
+            tools.scratchpad_read_with_cwd(ScratchpadReadParams { key: None }, Some(dir.path()));
+        assert!(!list_result.is_error.unwrap_or(false));
+        let text = extract_text(&list_result);
+        assert!(text.contains("findings"));
+        assert!(text.contains("todo"));
+    }
+
+    #[test]
+    fn test_scratchpad_read_missing_key() {
+        let dir = setup();
+        let tools = EditTools::new();
+
+        tools.scratchpad_write_with_cwd(
+            ScratchpadWriteParams {
+                key: "exists".to_string(),
+                content: "data".to_string(),
+                append: false,
+            },
+            Some(dir.path()),
+        );
+
+        let result = tools.scratchpad_read_with_cwd(
+            ScratchpadReadParams {
+                key: Some("nonexistent".to_string()),
+            },
+            Some(dir.path()),
+        );
+        assert!(result.is_error.unwrap_or(false));
+    }
+
+    #[test]
+    fn test_scratchpad_empty_dir() {
+        let dir = setup();
+        let tools = EditTools::new();
+
+        let result =
+            tools.scratchpad_read_with_cwd(ScratchpadReadParams { key: None }, Some(dir.path()));
+        assert!(!result.is_error.unwrap_or(false));
+        let text = extract_text(&result);
+        assert!(text.contains("No scratchpad notes found"));
     }
 
     #[test]

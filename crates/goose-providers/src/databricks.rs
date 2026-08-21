@@ -6,9 +6,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 use crate::api_client::{ApiClient, AuthMethod, TlsConfig};
 use crate::base::{ConfigKey, MessageStream, ModelInfo, Provider, ProviderMetadata};
@@ -428,7 +429,7 @@ impl DatabricksProvider {
         let cache_key = format!("{}:{}", self.host, endpoint_name);
         let cached = DATABRICKS_ENDPOINT_INFO_CACHE
             .lock()
-            .unwrap()
+            .await
             .get(&cache_key)
             .cloned();
 
@@ -441,7 +442,7 @@ impl DatabricksProvider {
         }
 
         let info = self.resolve_endpoint_info(endpoint_name).await?;
-        DATABRICKS_ENDPOINT_INFO_CACHE.lock().unwrap().insert(
+        DATABRICKS_ENDPOINT_INFO_CACHE.lock().await.insert(
             cache_key,
             CachedDatabricksEndpointInfo {
                 info: info.clone(),
@@ -525,7 +526,7 @@ impl Provider for DatabricksProvider {
         if let Some(refresh_hook) = &self.refresh_hook {
             refresh_hook();
         }
-        *self.token_cache.lock().unwrap() = None;
+        *self.token_cache.lock().await = None;
         tracing::info!("Invalidated secrets cache and token cache for credential refresh");
         Ok(())
     }

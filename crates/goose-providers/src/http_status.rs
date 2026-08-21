@@ -108,7 +108,19 @@ fn parse_http_date(value: &str) -> Option<SystemTime> {
 }
 
 pub fn is_context_length_exceeded_message(text: &str) -> bool {
-    let text_lower = text.to_lowercase();
+    fn ci_contains(haystack: &str, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        if needle.len() > haystack.len() {
+            return false;
+        }
+        let needle_bytes = needle.as_bytes();
+        let haystack_bytes = haystack.as_bytes();
+        haystack_bytes
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+    }
 
     let direct_context_phrases = [
         "context length",
@@ -123,15 +135,15 @@ pub fn is_context_length_exceeded_message(text: &str) -> bool {
     ];
     if direct_context_phrases
         .iter()
-        .any(|phrase| text_lower.contains(phrase))
+        .any(|phrase| ci_contains(text, phrase))
     {
         return true;
     }
 
-    if text_lower.contains("reduce the length")
+    if ci_contains(text, "reduce the length")
         && ["message", "messages", "input", "prompt"]
             .iter()
-            .any(|word| text_lower.contains(word))
+            .any(|word| ci_contains(text, word))
     {
         return true;
     }
@@ -143,7 +155,7 @@ pub fn is_context_length_exceeded_message(text: &str) -> bool {
         "prompt too long",
     ]
     .iter()
-    .any(|phrase| text_lower.contains(phrase))
+    .any(|phrase| ci_contains(text, phrase))
     {
         return true;
     }
@@ -159,7 +171,7 @@ pub fn is_context_length_exceeded_message(text: &str) -> bool {
         "total token",
     ]
     .iter()
-    .any(|phrase| text_lower.contains(phrase));
+    .any(|phrase| ci_contains(text, phrase));
     let mentions_limit = [
         "model limit",
         "model's limit",
@@ -170,17 +182,23 @@ pub fn is_context_length_exceeded_message(text: &str) -> bool {
         "tokens limit",
     ]
     .iter()
-    .any(|phrase| text_lower.contains(phrase));
+    .any(|phrase| ci_contains(text, phrase));
     let mentions_overflow = ["exceed", "too long", "too large", "over the limit"]
         .iter()
-        .any(|phrase| text_lower.contains(phrase));
+        .any(|phrase| ci_contains(text, phrase));
 
-    let words = text_lower.split(|character: char| !character.is_ascii_alphanumeric());
-    let mentions_request = words.clone().any(|word| word == "request");
-    let mentions_bytes = words.clone().any(|word| matches!(word, "byte" | "bytes"));
+    let words: Vec<&str> = text
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .collect();
+    let mentions_request = words
+        .iter()
+        .any(|word| word.eq_ignore_ascii_case("request"));
+    let mentions_bytes = words
+        .iter()
+        .any(|word| word.eq_ignore_ascii_case("byte") || word.eq_ignore_ascii_case("bytes"));
     let mentions_content_length = ["content length", "content-length"]
         .iter()
-        .any(|phrase| text_lower.contains(phrase));
+        .any(|phrase| ci_contains(text, phrase));
     let mentions_request_data_size = [
         "request size",
         "requestsize",
@@ -190,7 +208,7 @@ pub fn is_context_length_exceeded_message(text: &str) -> bool {
         "body size",
     ]
     .iter()
-    .any(|phrase| text_lower.contains(phrase));
+    .any(|phrase| ci_contains(text, phrase));
     let request_data_too_large = [
         "request body is too large",
         "request body too large",
@@ -200,7 +218,7 @@ pub fn is_context_length_exceeded_message(text: &str) -> bool {
         "payload too large",
     ]
     .iter()
-    .any(|phrase| text_lower.contains(phrase));
+    .any(|phrase| ci_contains(text, phrase));
     let mentions_byte_limit = mentions_request_data_size
         || request_data_too_large
         || (mentions_content_length && (mentions_request || mentions_bytes));

@@ -122,14 +122,18 @@ pub struct InferenceRunner<'a> {
     frontend_instructions: &'a Mutex<Option<String>>,
 }
 
-/// The agent-visible conversation as the provider sees it: tool requests left
-/// unanswered by an earlier turn are dropped, since nothing will answer them now.
-fn messages_for_provider(conversation: &Conversation, turn: &[Message]) -> Vec<Message> {
-    let answered: std::collections::HashSet<&str> = conversation
+fn answered_tool_ids(conversation: &Conversation) -> std::collections::HashSet<&str> {
+    conversation
         .messages()
         .iter()
         .flat_map(|message| message.get_tool_response_ids())
-        .collect();
+        .collect()
+}
+
+/// The agent-visible conversation as the provider sees it: tool requests left
+/// unanswered by an earlier turn are dropped, since nothing will answer them now.
+fn messages_for_provider(conversation: &Conversation, turn: &[Message]) -> Vec<Message> {
+    let answered = answered_tool_ids(conversation);
     let start = conversation.len() - turn.len();
     conversation
         .messages()
@@ -148,6 +152,34 @@ fn messages_for_provider(conversation: &Conversation, turn: &[Message]) -> Vec<M
         })
         .filter(|message| !message.content.is_empty())
         .collect()
+}
+
+/// Fast check for `ends_with_provider_turn` without building the full
+/// `messages_for_provider` vec. Scans backwards for the last non-empty
+/// agent-visible message (after filtering unanswered tool requests from
+/// before the current turn).
+fn provider_turn_ends_conversation(conversation: &Conversation, turn: &[Message]) -> bool {
+    let answered = answered_tool_ids(conversation);
+    let start = conversation.len() - turn.len();
+    for (index, message) in conversation.messages().iter().enumerate().rev() {
+        if !message.is_agent_visible() {
+            continue;
+        }
+        let mut projected = message.agent_visible_content();
+        if index < start {
+            projected.content.retain(|content| match content {
+                MessageContent::ToolRequest(request) => answered.contains(request.id.as_str()),
+                _ => true,
+            });
+        }
+        if !projected.content.is_empty() {
+            return matches!(
+                effective_role(&projected),
+                EffectiveRole::User | EffectiveRole::Tool
+            );
+        }
+    }
+    false
 }
 
 fn ends_with_provider_turn(messages: &[Message]) -> bool {
@@ -341,7 +373,7 @@ impl Inference<Session, GooseEffect> for InferenceRunner<'_> {
             return false;
         };
         trailing_error(conversation).is_none()
-            && ends_with_provider_turn(&messages_for_provider(conversation, turn))
+            && provider_turn_ends_conversation(conversation, turn)
     }
 
     async fn infer(
@@ -404,14 +436,7 @@ impl Inference<Session, GooseEffect> for InferenceRunner<'_> {
                     system_prompt,
                     &self.model_config,
                 );
-            let mut available_tools = tools
-                .iter()
-                .chain(toolshim_tools.iter())
-                .map(|tool| tool.name.as_ref())
-                .collect::<Vec<_>>();
-            available_tools.sort_unstable();
-            available_tools.dedup();
-            let available_tools = available_tools.join(", ");
+            let available_tools = std::sync::OnceLock::new();
             for message in &mut messages_for_provider {
                 for content in &mut message.content {
                     let MessageContent::ToolResponse(response) = content else {
@@ -426,9 +451,19 @@ impl Inference<Session, GooseEffect> for InferenceRunner<'_> {
                     let Ok(result) = &mut response.tool_result else {
                         continue;
                     };
+                    let tools_list = available_tools.get_or_init(|| {
+                        let mut names: Vec<_> = tools
+                            .iter()
+                            .chain(toolshim_tools.iter())
+                            .map(|tool| tool.name.as_ref())
+                            .collect();
+                        names.sort_unstable();
+                        names.dedup();
+                        names.join(", ")
+                    });
                     result.content.push(rmcp::model::ContentBlock::text(format!(
                         "Available tools: [{}].",
-                        available_tools
+                        tools_list
                     )));
                 }
             }
@@ -451,7 +486,7 @@ impl Inference<Session, GooseEffect> for InferenceRunner<'_> {
                     );
                 }
             }
-            let turn = messages_since_kickoff(conversation)?;
+            let turn = messages;
             let turn_start = turn
                 .first()
                 .and_then(|message| chrono::DateTime::from_timestamp(message.created, 0))
@@ -535,7 +570,11 @@ impl Inference<Session, GooseEffect> for InferenceRunner<'_> {
                         }
                         if let Some(mut chunk) = msg_opt {
                             if let Some(inference) = &inference {
-                                chunk = chunk.with_inference_if_assistant(inference.clone());
+                                if chunk.role == rmcp::model::Role::Assistant
+                                    && chunk.metadata.inference.is_none()
+                                {
+                                    chunk = chunk.with_inference_if_assistant(inference.clone());
+                                }
                             }
                             chunk.content.retain(|content| match content {
                                 MessageContent::ToolRequest(request) => {

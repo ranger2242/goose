@@ -102,6 +102,21 @@ export default function ProgressiveMessageList({
   const [isLoading, setIsLoading] = useState(() => messages.length > showLoadingThreshold);
   const timeoutRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+
+  // Windowing: limit DOM nodes for very long conversations by only rendering
+  // the most recent messages. A larger buffer is kept than strictly visible to
+  // allow smooth scrolling. Older messages are pruned from the DOM.
+  const MAX_VISIBLE_MESSAGES = 200;
+  const windowStart = Math.max(0, renderedCount - MAX_VISIBLE_MESSAGES);
+
+  // Stable messages reference that only changes when message count changes,
+  // not on every token update. This prevents GooseMessage memo invalidation
+  // during streaming.
+  const stableMessagesRef = useRef(messages);
+  if (stableMessagesRef.current.length !== messages.length) {
+    stableMessagesRef.current = messages;
+  }
+  const stableMessages = stableMessagesRef.current;
   const hasOnlyToolResponses = (message: Message) =>
     message.content.every((c) => c.type === 'toolResponse');
 
@@ -113,12 +128,12 @@ export default function ProgressiveMessageList({
   const getPreviousResolvedModel = useCallback(
     (index: number): string | null => {
       for (let i = index - 1; i >= 0; i--) {
-        const model = getResolvedModel(messages[i]);
+        const model = getResolvedModel(stableMessages[i]);
         if (model) return model;
       }
       return null;
     },
-    [getResolvedModel, messages]
+    [getResolvedModel, stableMessages]
   );
 
   const renderModelChangeDisclosure = useCallback(
@@ -197,7 +212,6 @@ export default function ProgressiveMessageList({
     batchSize,
     batchDelay,
     showLoadingThreshold,
-    renderedCount,
     onRenderingComplete,
   ]);
 
@@ -238,14 +252,20 @@ export default function ProgressiveMessageList({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isLoading, messages.length]);
 
-  // Detect tool call chains
-  const toolCallChains = useMemo(() => identifyConsecutiveToolCalls(messages), [messages]);
+  // Detect tool call chains - only recompute when message count changes,
+  // not on every token update (which changes array identity but not chains)
+  const toolCallChains = useMemo(
+    () => identifyConsecutiveToolCalls(messages),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [messages.length],
+  );
 
-  // Render messages up to the current rendered count
+  // Render messages up to the current rendered count, with windowing
   const renderMessages = useCallback(() => {
-    const messagesToRender = messages.slice(0, renderedCount);
+    const messagesToRender = messages.slice(windowStart, renderedCount);
     return messagesToRender
-      .map((message, index) => {
+      .map((message, relativeIndex) => {
+        const index = windowStart + relativeIndex;
         if (!message.metadata.userVisible) {
           return null;
         }
@@ -304,7 +324,7 @@ export default function ProgressiveMessageList({
                 <GooseMessage
                   sessionId={chat.sessionId}
                   message={message}
-                  messages={messages}
+                  messages={stableMessages}
                   append={append}
                   toolCallNotifications={toolCallNotifications}
                   isStreaming={
@@ -324,6 +344,7 @@ export default function ProgressiveMessageList({
   }, [
     messages,
     renderedCount,
+    windowStart,
     renderMessage,
     isUserMessage,
     chat,

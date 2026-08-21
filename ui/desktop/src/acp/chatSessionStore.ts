@@ -239,7 +239,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
 
   const setMessages: AcpChatSessionActions['setMessages'] = (sessionId, messages) => {
     const entry = getOrCreateEntry(sessionId);
-    entry.messages = cloneMessages(messages);
+    entry.messages = messages;
     retainPendingLocalSteerMessageIds(entry);
     entry.adapter = createAdapterForEntry(entry);
     return notify(sessionId, entry);

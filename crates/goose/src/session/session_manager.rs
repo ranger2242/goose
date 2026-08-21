@@ -444,6 +444,10 @@ impl SessionManager {
         self.storage.add_message(id, message).await
     }
 
+    pub async fn add_messages(&self, id: &str, messages: &[Message]) -> Result<()> {
+        self.storage.add_messages(id, messages).await
+    }
+
     pub async fn replace_conversation(&self, id: &str, conversation: &Conversation) -> Result<()> {
         self.storage.replace_conversation(id, conversation).await
     }
@@ -649,6 +653,19 @@ impl SessionManager {
     {
         self.storage
             .update_message_metadata(id, message_id, f)
+            .await
+    }
+
+    pub async fn set_messages_agent_invisible(
+        &self,
+        session_id: &str,
+        message_ids: &[String],
+    ) -> Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        self.storage
+            .set_messages_agent_invisible(session_id, message_ids)
             .await
     }
 
@@ -1822,7 +1839,15 @@ impl SessionStorage {
 
             let content = serde_json::from_str(&content_json)?;
             let metadata = metadata_json
-                .and_then(|json| serde_json::from_str(&json).ok())
+                .and_then(|json| match serde_json::from_str(&json) {
+                    Ok(metadata) => Some(metadata),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to deserialize message metadata, using defaults: {e}"
+                        );
+                        None
+                    }
+                })
                 .unwrap_or_default();
 
             let mut message = Message::new(role, created_timestamp, content);
@@ -1837,40 +1862,49 @@ impl SessionStorage {
     }
 
     async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
+        self.add_messages(session_id, std::slice::from_ref(message))
+            .await
+    }
+
+    async fn add_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let metadata_json = serde_json::to_string(&message.metadata)?;
-        // Messages are read back ordered by (created_timestamp, id), so one built
-        // before the messages it is appended after would sort ahead of them —
-        // operations do that whenever they prepare a reply and fill it in while a
-        // tool runs. Never move a message ahead of what is already stored.
         let latest: Option<i64> =
             sqlx::query_scalar("SELECT MAX(created_timestamp) FROM messages WHERE session_id = ?")
                 .bind(session_id)
                 .fetch_one(&mut *tx)
                 .await?;
-        let created = message.created.max(latest.unwrap_or(message.created));
+        let mut max_created = latest.unwrap_or(0);
 
-        let message_id = message
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
+        for message in messages {
+            let metadata_json = serde_json::to_string(&message.metadata)?;
+            let created = message.created.max(max_created);
+            max_created = max_created.max(created);
 
-        sqlx::query(
-            r#"
-            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?)
-        "#,
-        )
-        .bind(message_id)
-        .bind(session_id)
-        .bind(role_to_string(&message.role))
-        .bind(serde_json::to_string(&message.content)?)
-        .bind(created)
-        .bind(metadata_json)
-        .execute(&mut *tx)
-        .await?;
+            let message_id = message
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
+
+            sqlx::query(
+                r#"
+                INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+            "#,
+            )
+            .bind(message_id)
+            .bind(session_id)
+            .bind(role_to_string(&message.role))
+            .bind(serde_json::to_string(&message.content)?)
+            .bind(created)
+            .bind(metadata_json)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         sqlx::query("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?")
             .bind(session_id)
@@ -1893,28 +1927,27 @@ impl SessionStorage {
             .execute(&mut *tx)
             .await?;
 
-        for message in conversation.messages() {
-            let metadata_json = serde_json::to_string(&message.metadata)?;
-
-            let message_id = message
-                .id
-                .clone()
-                .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
-
-            sqlx::query(
-                r#"
-            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?)
-        "#,
-            )
-            .bind(message_id)
-            .bind(session_id)
-            .bind(role_to_string(&message.role))
-            .bind(serde_json::to_string(&message.content)?)
-            .bind(message.created)
-            .bind(metadata_json)
-            .execute(&mut *tx)
-            .await?;
+        let messages = conversation.messages();
+        const BATCH_SIZE: usize = 100;
+        for chunk in messages.chunks(BATCH_SIZE) {
+            let mut builder = sqlx::QueryBuilder::<Sqlite>::new(
+                "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) ",
+            );
+            builder.push_values(chunk, |mut b, message| {
+                let metadata_json = serde_json::to_string(&message.metadata).unwrap_or_default();
+                let message_id = message
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
+                let content_json = serde_json::to_string(&message.content).unwrap_or_default();
+                b.push_bind(message_id)
+                    .push_bind(session_id)
+                    .push_bind(role_to_string(&message.role))
+                    .push_bind(content_json)
+                    .push_bind(message.created)
+                    .push_bind(metadata_json);
+            });
+            builder.build().execute(&mut *tx).await?;
         }
 
         tx.commit().await?;
@@ -2533,6 +2566,42 @@ impl SessionStorage {
 
         tx.commit().await?;
 
+        Ok(())
+    }
+
+    async fn set_messages_agent_invisible(
+        &self,
+        session_id: &str,
+        message_ids: &[String],
+    ) -> Result<()> {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        for message_id in message_ids {
+            let current_metadata_json = sqlx::query_scalar::<_, String>(
+                "SELECT metadata_json FROM messages WHERE message_id = ? AND session_id = ?",
+            )
+            .bind(message_id)
+            .bind(session_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let mut current_metadata: crate::conversation::message::MessageMetadata =
+                serde_json::from_str(&current_metadata_json)?;
+            current_metadata.agent_visible = false;
+            let metadata_json = serde_json::to_string(&current_metadata)?;
+
+            sqlx::query(
+                "UPDATE messages SET metadata_json = ? WHERE message_id = ? AND session_id = ?",
+            )
+            .bind(metadata_json)
+            .bind(message_id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 

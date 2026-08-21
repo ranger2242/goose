@@ -4,6 +4,7 @@ use goose_providers::conversation::token_usage::ProviderUsage;
 use goose_providers::errors::ProviderError;
 use rmcp::model::Role;
 use serde::Serialize;
+use std::collections::HashSet;
 use tracing::warn;
 
 use crate::format::format_message_for_compacting;
@@ -65,10 +66,11 @@ fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<&Mess
         }
     }
 
+    let remove_set: HashSet<usize> = indices_to_remove.into_iter().collect();
     messages
         .iter()
         .enumerate()
-        .filter(|(i, _)| !indices_to_remove.contains(i))
+        .filter(|(i, _)| !remove_set.contains(i))
         .map(|(_, msg)| msg)
         .collect()
 }

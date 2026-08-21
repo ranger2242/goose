@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
-use tracing::info;
+use tracing::{info, warn};
 
 fn partial_path_for(destination: &Path) -> PathBuf {
     destination.with_extension(
@@ -32,7 +32,9 @@ pub fn cleanup_partial_downloads(
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "part") && !should_keep(&path) {
-                let _ = std::fs::remove_file(&path);
+                if let Err(e) = std::fs::remove_file(&path) {
+                    warn!(path = %path.display(), error = %e, "Failed to remove partial download file");
+                }
             }
             if path.is_dir() {
                 if let Ok(sub_entries) = std::fs::read_dir(&path) {
@@ -41,7 +43,9 @@ pub fn cleanup_partial_downloads(
                         if sub_path.extension().is_some_and(|e| e == "part")
                             && !should_keep(&sub_path)
                         {
-                            let _ = std::fs::remove_file(&sub_path);
+                            if let Err(e) = std::fs::remove_file(&sub_path) {
+                                warn!(path = %sub_path.display(), error = %e, "Failed to remove partial download file");
+                            }
                         }
                     }
                 }
@@ -592,24 +596,9 @@ impl DownloadManager {
                             None
                         };
 
-                        let current_total = if let Ok(dl) = downloads.lock() {
-                            dl.get(model_id).map(|p| p.total_bytes).unwrap_or(0)
-                        } else {
-                            0
-                        };
-
-                        let eta_seconds = if let Some(speed) = speed_bps {
-                            if speed > 0 && current_total > 0 {
-                                Some(current_total.saturating_sub(*cumulative_bytes) / speed)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-
                         if let Ok(mut dl) = downloads.lock() {
                             if let Some(progress) = dl.get_mut(model_id) {
+                                let current_total = progress.total_bytes;
                                 progress.bytes_downloaded = *cumulative_bytes;
                                 progress.progress_percent = if current_total > 0 {
                                     (*cumulative_bytes as f64 / current_total as f64 * 100.0) as f32
@@ -617,7 +606,17 @@ impl DownloadManager {
                                     0.0
                                 };
                                 progress.speed_bps = speed_bps;
-                                progress.eta_seconds = eta_seconds;
+                                progress.eta_seconds = if let Some(speed) = speed_bps {
+                                    if speed > 0 && current_total > 0 {
+                                        Some(
+                                            current_total.saturating_sub(*cumulative_bytes) / speed,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
                             }
                         }
                     }

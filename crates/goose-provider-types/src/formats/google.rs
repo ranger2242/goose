@@ -441,6 +441,7 @@ where
         let mut last_signature: Option<String> = None;
         let stream_id = Uuid::new_v4().to_string();
         let mut incomplete_data: Option<String> = None;
+        let mut output_token_limit_reached = false;
 
         while let Some(line_result) = stream.next().await {
             let line = line_result?;
@@ -525,6 +526,18 @@ where
                 .and_then(|c| c.get("parts"))
                 .and_then(|p| p.as_array());
 
+            if let Some(finish_reason) = chunk
+                .get("candidates")
+                .and_then(|v| v.as_array())
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("finishReason"))
+                .and_then(|f| f.as_str())
+            {
+                if finish_reason == "MAX_TOKENS" {
+                    output_token_limit_reached = true;
+                }
+            }
+
             if let Some(parts) = parts {
                 for part in parts {
                     if let Some(content) = process_response_part_impl(part, &mut last_signature) {
@@ -537,6 +550,12 @@ where
                     }
                 }
             }
+        }
+
+        if output_token_limit_reached {
+            let mut marker = Message::assistant();
+            marker.metadata.output_token_limit_reached = true;
+            yield (Some(marker), None);
         }
 
         if let Some(usage) = final_usage {
@@ -1404,6 +1423,66 @@ mod tests {
         assert!(
             message_ids.iter().all(|id| id == first_id),
             "All streaming messages should have the same ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_streaming_max_tokens_sets_output_token_limit_flag() {
+        use futures::StreamExt;
+
+        let stream_data = concat!(
+            r#"data: {"candidates": [{"content": {"role": "model", "#,
+            r#""parts": [{"text": "Partial response"}]}, "#,
+            r#""finishReason": "MAX_TOKENS"}]}"#,
+        );
+        let lines: Vec<Result<String, anyhow::Error>> =
+            stream_data.lines().map(|l| Ok(l.to_string())).collect();
+        let stream = Box::pin(futures::stream::iter(lines));
+        let mut message_stream = std::pin::pin!(response_to_streaming_message(stream));
+
+        let mut saw_marker = false;
+        while let Some(result) = message_stream.next().await {
+            let (message, _) = result.unwrap();
+            if let Some(msg) = message {
+                if msg.metadata.output_token_limit_reached {
+                    saw_marker = true;
+                }
+            }
+        }
+
+        assert!(
+            saw_marker,
+            "MAX_TOKENS finish reason should set output_token_limit_reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_streaming_normal_finish_does_not_set_output_token_limit_flag() {
+        use futures::StreamExt;
+
+        let stream_data = concat!(
+            r#"data: {"candidates": [{"content": {"role": "model", "#,
+            r#""parts": [{"text": "Complete response"}]}, "#,
+            r#""finishReason": "STOP"}]}"#,
+        );
+        let lines: Vec<Result<String, anyhow::Error>> =
+            stream_data.lines().map(|l| Ok(l.to_string())).collect();
+        let stream = Box::pin(futures::stream::iter(lines));
+        let mut message_stream = std::pin::pin!(response_to_streaming_message(stream));
+
+        let mut saw_marker = false;
+        while let Some(result) = message_stream.next().await {
+            let (message, _) = result.unwrap();
+            if let Some(msg) = message {
+                if msg.metadata.output_token_limit_reached {
+                    saw_marker = true;
+                }
+            }
+        }
+
+        assert!(
+            !saw_marker,
+            "STOP finish reason should not set output_token_limit_reached"
         );
     }
 

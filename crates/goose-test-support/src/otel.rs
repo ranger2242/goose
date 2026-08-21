@@ -48,8 +48,9 @@ pub fn clear_otel_env(overrides: &[(&'static str, &'static str)]) -> OtelTestGua
         "OTEL_SERVICE_NAME",
         "OTEL_TRACES_EXPORTER",
     ];
+    let mut keys_set: std::collections::HashSet<&'static str> = keys.iter().copied().collect();
     for &(k, _) in overrides {
-        if !keys.contains(&k) {
+        if keys_set.insert(k) {
             keys.push(k);
         }
     }

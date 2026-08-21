@@ -8,6 +8,7 @@ use crate::providers::base::Provider;
 use crate::providers::base::{stream_from_single_message, MessageStream};
 use crate::{config::Config, token_counter::create_token_counter};
 use anyhow::Result;
+use futures::future;
 use goose_providers::conversation::token_usage::ProviderUsage;
 use goose_providers::errors::ProviderError;
 use goose_providers::model::ModelConfig;
@@ -212,12 +213,16 @@ pub(crate) async fn count_context_tokens(conversation: &Conversation) -> Result<
     let counter = create_token_counter()
         .await
         .map_err(|error| anyhow::anyhow!("Failed to create token counter: {error}"))?;
-    let total: usize = conversation
+    let agent_visible: Vec<Message> = conversation
         .messages()
         .iter()
         .filter(|message| message.is_agent_visible())
-        .map(|message| counter.count_chat_tokens("", std::slice::from_ref(message), &[]))
-        .sum();
+        .cloned()
+        .collect();
+    if agent_visible.is_empty() {
+        return Ok(0);
+    }
+    let total = counter.count_chat_tokens("", &agent_visible, &[]);
     Ok(total.try_into()?)
 }
 
@@ -256,13 +261,16 @@ pub async fn check_if_compaction_needed(
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to create token counter: {}", e))?;
 
-            let token_counts: Vec<_> = messages
+            let agent_visible: Vec<Message> = messages
                 .iter()
                 .filter(|m| m.is_agent_visible())
-                .map(|msg| token_counter.count_chat_tokens("", std::slice::from_ref(msg), &[]))
+                .cloned()
                 .collect();
-
-            (token_counts.iter().sum(), "estimated")
+            if agent_visible.is_empty() {
+                return Ok(false);
+            }
+            let total = token_counter.count_chat_tokens("", &agent_visible, &[]);
+            (total, "estimated")
         }
     };
 
@@ -383,58 +391,59 @@ pub fn tool_ids_to_summarize(
 ) -> Vec<String> {
     let messages = conversation.messages();
 
-    let mut tool_call_ids: Vec<String> = Vec::new();
+    let all_tool_ids: Vec<String> = messages
+        .iter()
+        .filter(|msg| msg.is_agent_visible())
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|content| match content {
+            MessageContent::ToolRequest(req) => Some(req.id.clone()),
+            _ => None,
+        })
+        .collect();
 
-    for msg in messages.iter() {
-        if !msg.is_agent_visible() {
-            continue;
-        }
-
-        for content in &msg.content {
-            if let MessageContent::ToolRequest(req) = content {
-                tool_call_ids.push(req.id.clone());
-            }
-        }
-    }
-
-    // Never summarize the last N tool calls (current turn)
-    let eligible = tool_call_ids.len().saturating_sub(protect_last_n);
+    let total_tool_calls = all_tool_ids.len();
+    let eligible = total_tool_calls.saturating_sub(protect_last_n);
     if eligible <= cutoff + TOOLCALL_SUMMARIZATION_BATCH_SIZE {
         return Vec::new();
     }
 
-    tool_call_ids
+    all_tool_ids
         .into_iter()
         .take(TOOLCALL_SUMMARIZATION_BATCH_SIZE)
         .collect()
 }
 
 fn agent_visible_tool_pair(conversation: &Conversation, tool_id: &str) -> Result<Vec<Message>> {
-    let matching_messages = conversation
-        .messages()
-        .iter()
-        .filter(|m| {
-            m.content.iter().any(|c| match c {
-                MessageContent::ToolRequest(req) => req.id == tool_id,
-                MessageContent::ToolResponse(resp) => resp.id == tool_id,
-                _ => false,
-            })
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let matching_messages =
-        Conversation::new_unvalidated(matching_messages).agent_visible_messages();
+    let mut has_request = false;
+    let mut has_response = false;
+    let mut matching_messages = Vec::new();
 
-    let has_request = matching_messages.iter().any(|message| {
-        message.content.iter().any(
-            |content| matches!(content, MessageContent::ToolRequest(request) if request.id == tool_id),
-        )
-    });
-    let has_response = matching_messages.iter().any(|message| {
-        message.content.iter().any(
-            |content| matches!(content, MessageContent::ToolResponse(response) if response.id == tool_id),
-        )
-    });
+    for m in conversation.messages().iter() {
+        let mut matches = false;
+        for c in &m.content {
+            match c {
+                MessageContent::ToolRequest(req) if req.id == tool_id => {
+                    if m.is_agent_visible() {
+                        has_request = true;
+                    }
+                    matches = true;
+                }
+                MessageContent::ToolResponse(resp) if resp.id == tool_id => {
+                    if m.is_agent_visible() {
+                        has_response = true;
+                    }
+                    matches = true;
+                }
+                _ => {}
+            }
+        }
+        if matches && m.is_agent_visible() {
+            matching_messages.push(m.agent_visible_content());
+        }
+    }
+
+    matching_messages.retain(|m| !m.content.is_empty());
+
     if !has_request || !has_response {
         return Err(anyhow::anyhow!(
             "No agent-visible tool pair found for tool id: {}",
@@ -496,7 +505,7 @@ pub fn maybe_summarize_tool_pairs(
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
     session_id: String,
-    conversation: Conversation,
+    conversation: &Conversation,
     cutoff: usize,
     protect_last_n: usize,
 ) -> Option<JoinHandle<Vec<(Message, String)>>> {
@@ -504,29 +513,44 @@ pub fn maybe_summarize_tool_pairs(
         return None;
     }
 
-    let tool_ids = tool_ids_to_summarize(&conversation, cutoff, protect_last_n);
+    let tool_ids = tool_ids_to_summarize(conversation, cutoff, protect_last_n);
     if tool_ids.is_empty() {
         return None;
     }
 
+    let conversation = Arc::new(conversation.clone());
     Some(tokio::spawn(async move {
-        let mut results = Vec::new();
-        for tool_id in tool_ids {
-            match summarize_tool_call(
-                provider.as_ref(),
-                &model_config,
-                &session_id,
-                &conversation,
-                &tool_id,
-            )
-            .await
-            {
-                Ok(summary) => results.push((summary, tool_id)),
-                Err(e) => {
-                    warn!("Failed to summarize tool pair: {}", e);
+        let futures: Vec<_> = tool_ids
+            .into_iter()
+            .map(|tool_id| {
+                let provider = Arc::clone(&provider);
+                let model_config = model_config.clone();
+                let session_id = session_id.clone();
+                let conversation = Arc::clone(&conversation);
+                async move {
+                    match summarize_tool_call(
+                        provider.as_ref(),
+                        &model_config,
+                        &session_id,
+                        conversation.as_ref(),
+                        &tool_id,
+                    )
+                    .await
+                    {
+                        Ok(summary) => Some((summary, tool_id)),
+                        Err(e) => {
+                            warn!("Failed to summarize tool pair: {}", e);
+                            None
+                        }
+                    }
                 }
-            }
-        }
+            })
+            .collect();
+        let results: Vec<(Message, String)> = future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         results
     }))
 }

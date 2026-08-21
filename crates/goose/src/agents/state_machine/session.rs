@@ -38,10 +38,23 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         }
         usage::enrich(session, effects);
 
-        for effect in effects.iter_mut() {
-            match effect {
-                GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
-                    self.add_message(&session.id, message).await?;
+        let mut i = 0;
+        while i < effects.len() {
+            match &effects[i] {
+                GooseEffect::Conversation(ConversationEffect::AppendMessage(_)) => {
+                    let mut batch = Vec::new();
+                    while i < effects.len() {
+                        if let GooseEffect::Conversation(ConversationEffect::AppendMessage(
+                            message,
+                        )) = &effects[i]
+                        {
+                            batch.push(message.clone());
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.add_messages(&session.id, &batch).await?;
                 }
                 GooseEffect::Conversation(ConversationEffect::ReplaceConversation(
                     conversation,
@@ -51,6 +64,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .usage(usage::estimate_context(conversation).await?)
                         .apply()
                         .await?;
+                    i += 1;
                 }
                 GooseEffect::ReplaceConversation {
                     conversation,
@@ -64,6 +78,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .usage(usage::estimate_context(conversation).await?)
                         .apply()
                         .await?;
+                    i += 1;
                 }
                 GooseEffect::Conversation(ConversationEffect::PatchToolRequestMeta {
                     tool_call_id,
@@ -71,6 +86,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                 }) => {
                     self.update_tool_request_meta(&session.id, tool_call_id, patch.clone())
                         .await?;
+                    i += 1;
                 }
                 GooseEffect::Conversation(ConversationEffect::SetMessageVisibility {
                     message_id,
@@ -83,21 +99,25 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         metadata
                     })
                     .await?;
+                    i += 1;
                 }
                 GooseEffect::SetRecipe(recipe) => {
                     self.update(&session.id)
                         .recipe(recipe.as_ref().clone())
                         .apply()
                         .await?;
+                    i += 1;
                 }
                 GooseEffect::SetExtensionData(extension_data) => {
                     self.update(&session.id)
                         .extension_data(extension_data.clone())
                         .apply()
                         .await?;
+                    i += 1;
                 }
                 GooseEffect::RecordUsage(provider_usage) => {
                     usage::record(self, session, provider_usage, false).await?;
+                    i += 1;
                 }
             }
         }
@@ -172,12 +192,13 @@ pub(crate) async fn run(
     }
 
     let mut turn_usage = goose_providers::conversation::token_usage::Usage::default();
+    let mut session = runtime.load(session_id).await?;
     loop {
-        let session = runtime.load(session_id).await?;
         let Some(mut result) = machine.step(&session, emit).await? else {
             break;
         };
         tracing::debug!(target: "goose::state_machine", step = result.applied_step, "applied step");
+        let has_effects = !result.effects.is_empty();
         for effect in &result.effects {
             if let Some(usage) = runtime.usage(effect) {
                 turn_usage += usage;
@@ -186,6 +207,9 @@ pub(crate) async fn run(
         machine.apply(runtime, &session, &mut result, emit).await?;
         if result.yield_to_client {
             break;
+        }
+        if has_effects {
+            session = runtime.load(session_id).await?;
         }
     }
 

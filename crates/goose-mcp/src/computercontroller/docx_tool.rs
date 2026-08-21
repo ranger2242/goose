@@ -217,7 +217,7 @@ fn parse_update_mode(
         _ => {
             return Err(invalid_params(
                 "Invalid mode. Must be 'append', 'replace', 'structured', or 'add_image'",
-            ))
+            ));
         }
     };
     Ok((mode, style))
@@ -438,32 +438,45 @@ pub async fn docx_tool(
     content: Option<&str>,
     params: Option<&serde_json::Value>,
 ) -> Result<Vec<ContentBlock>, ErrorData> {
-    match operation {
-        "extract_text" => do_extract_text(path),
+    let path = path.to_string();
+    let operation = operation.to_string();
+    let content = content.map(|s| s.to_string());
+    let params = params.cloned();
+    tokio::task::spawn_blocking(move || match operation.as_str() {
+        "extract_text" => do_extract_text(&path),
         "update_doc" => {
             let content = content
+                .as_deref()
                 .ok_or_else(|| invalid_params("Content parameter required for update_doc"))?;
-            let (mode, style) = parse_update_mode(params)?;
+            let (mode, style) = parse_update_mode(params.as_ref())?;
 
             match mode {
-                UpdateMode::Append => do_append(path, content, &style),
-                UpdateMode::Replace { old_text } => do_replace(path, content, &old_text, &style),
+                UpdateMode::Append => do_append(&path, content, &style),
+                UpdateMode::Replace { old_text } => do_replace(&path, content, &old_text, &style),
                 UpdateMode::InsertStructured {
                     level,
                     style: mode_style,
-                } => do_insert_structured(path, content, &level, &mode_style.or(style)),
+                } => do_insert_structured(&path, content, &level, &mode_style.or(style)),
                 UpdateMode::AddImage {
                     image_path,
                     width,
                     height,
-                } => do_add_image(path, content, &image_path, width, height, &style),
+                } => do_add_image(&path, content, &image_path, width, height, &style),
             }
         }
         _ => Err(invalid_params(format!(
             "Invalid operation: {}. Valid operations are: 'extract_text', 'update_doc'",
             operation
         ))),
-    }
+    })
+    .await
+    .map_err(|e| {
+        ErrorData::new(
+            ErrorCode::INTERNAL_ERROR,
+            format!("spawn_blocking task failed: {}", e),
+            None,
+        )
+    })?
 }
 
 #[cfg(test)]

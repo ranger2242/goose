@@ -84,11 +84,13 @@ const DEFAULT_MAX_TURNS: u32 = 1000;
 const DEFAULT_STOP_HOOK_BLOCK_CAP: u32 = 8;
 const COMPACTION_PROGRESS_TEXT: &str = "goose is compacting the conversation...";
 const MAX_EMPTY_TURN_RETRIES: u32 = 3;
-const MAX_TEXT_ONLY_NUDGES: u32 = 2;
+const MAX_TEXT_ONLY_NUDGES: u32 = 3;
+const MAX_OUTPUT_TOKEN_CONTINUATIONS: u32 = 5;
 const EMPTY_TURN_MESSAGE: &str =
     "The model returned an empty response. Please resend your message to continue.";
-const TOOL_NUDGE_MESSAGE: &str =
-    "You described a plan but did not call any tools. Proceed now by calling the appropriate tools to implement your plan. Do not describe what you will do — call the tools directly.";
+const TOOL_NUDGE_MESSAGE: &str = "You produced text without calling any tools. Stop describing what you plan to do and call the tools now. Use read_text_file to read files, edit to modify files, shell to run commands, and search_files to search. Do not write another plan — execute it by calling tools.";
+const OUTPUT_TOKEN_LIMIT_CONTINUATION_MESSAGE: &str =
+    "Your previous response was cut off because it reached the output token limit. Continue exactly from where you left off, without repeating any previous content.";
 const DEFAULT_FRONTEND_INSTRUCTIONS: &str = "The following tools are provided directly by the frontend and will be executed by the frontend when called.";
 
 fn provider_creation_error(error: anyhow::Error, context: impl fmt::Display) -> anyhow::Error {
@@ -96,35 +98,7 @@ fn provider_creation_error(error: anyhow::Error, context: impl fmt::Display) -> 
     error.context(message)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolCategory {
-    Shell,
-    Read,
-    Write,
-    Other,
-}
-
-fn categorize_tool(tool_name: &str) -> ToolCategory {
-    let local = tool_name.rsplit("__").next().unwrap_or(tool_name);
-    match local {
-        "shell" | "bash" | "exec" | "run" => ToolCategory::Shell,
-        "read" | "view" | "cat" | "read_file" => ToolCategory::Read,
-        "write" | "edit" | "patch" | "write_file" | "edit_file" => ToolCategory::Write,
-        _ => ToolCategory::Other,
-    }
-}
-
-fn extract_string_arg(input: &Value, keys: &[&str]) -> Option<String> {
-    let obj = input.as_object()?;
-    for k in keys {
-        if let Some(s) = obj.get(*k).and_then(|v| v.as_str()) {
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
-}
+use crate::agents::tool_category::{categorize_tool, extract_string_arg, ToolCategory};
 
 pub(crate) fn stop_hook_denial_context_message(plugin: &str, reason: &str) -> Message {
     let nudge = format!(
@@ -801,7 +775,7 @@ impl Agent {
         working_dir: &std::path::Path,
     ) -> Result<ReplyContext> {
         let unfixed_messages = unfixed_conversation.messages().clone();
-        let (conversation, issues) = fix_conversation(unfixed_conversation.clone());
+        let (conversation, issues) = fix_conversation(unfixed_conversation);
         if !issues.is_empty() {
             debug!(
                 "Conversation issue fixed: {}",
@@ -2093,7 +2067,6 @@ impl Agent {
         )
         .await?;
 
-        let conversation_to_compact = conversation.clone();
         let reply_span = tracing::Span::current();
 
         Ok(Box::pin(async_stream::try_stream! {
@@ -2130,11 +2103,13 @@ impl Agent {
                 );
 
                 let compact_model_config = self.model_config_for_session(&session_config.id).await?;
+                let compact_provider = self.provider().await?;
+                let compact_provider_name = compact_provider.get_name().to_string();
                 match compact_messages(
-                    self.provider().await?.as_ref(),
+                    compact_provider.as_ref(),
                     &compact_model_config,
                     &session_config.id,
-                    &conversation_to_compact,
+                    &conversation,
                     false,
                 )
                 .await
@@ -2142,7 +2117,7 @@ impl Agent {
                     Ok(compaction) => {
                         let compacted_conversation = compaction.conversation;
                         session_manager.replace_conversation(&session_config.id, &compacted_conversation).await?;
-                        self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), &compaction.usage, Some(compaction.retained_context_tokens)).await?;
+                        self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), &compaction.usage, Some(compaction.retained_context_tokens), Some(&compact_provider_name)).await?;
 
                         yield AgentEvent::HistoryReplaced(compacted_conversation.clone());
 
@@ -2301,6 +2276,7 @@ impl Agent {
             let mut compaction_attempts = 0;
             let mut empty_turn_retries = 0u32;
             let mut text_only_nudges = 0u32;
+            let mut output_token_continuations = 0u32;
             let mut retrying_after_empty_turn = false;
             let mut last_assistant_text = String::new();
             let mut turn_total_usage = Usage::default();
@@ -2431,7 +2407,7 @@ impl Agent {
                 }
 
                 let mut stream = crate::agents::reply_parts::stream_response_from_provider(
-                    self.provider().await?,
+                    provider.clone(),
                     model_config.clone(),
                     &session_config.id,
                     &system_prompt,
@@ -2451,10 +2427,10 @@ impl Agent {
                     None
                 } else {
                     crate::context_mgmt::maybe_summarize_tool_pairs(
-                        self.provider().await?,
+                        provider.clone(),
                         model_config.clone(),
                         session_config.id.clone(),
-                        conversation.clone(),
+                        &conversation,
                         tool_call_cut_off,
                         current_turn_tool_count,
                     )
@@ -2500,13 +2476,16 @@ impl Agent {
                             compaction_attempts = 0;
 
                             if let Some(ref usage) = usage {
-                                let enriched = self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), usage, None).await?;
+                                let enriched = self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), usage, None, Some(&provider_name)).await?;
                                 yield AgentEvent::Usage(enriched.clone());
                                 turn_total_usage += enriched.usage;
                                 pending_turn_usage = Some(enriched);
                             }
 
                             if let Some(response) = response {
+                                if response.metadata.output_token_limit_reached {
+                                    info!("Provider reached output token limit");
+                                }
                                 provider_reached_output_token_limit |=
                                     response.metadata.output_token_limit_reached;
 
@@ -3001,7 +2980,7 @@ impl Agent {
                             );
 
                             match compact_messages(
-                                self.provider().await?.as_ref(),
+                                provider.as_ref(),
                                 &model_config,
                                 &session_config.id,
                                 &conversation,
@@ -3011,7 +2990,7 @@ impl Agent {
                             {
                                 Ok(compaction) => {
                                     session_manager.replace_conversation(&session_config.id, &compaction.conversation).await?;
-                                    self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), &compaction.usage, Some(compaction.retained_context_tokens)).await?;
+                                    self.update_session_metrics(&session_config.id, session_config.schedule_id.clone(), &compaction.usage, Some(compaction.retained_context_tokens), Some(&provider_name)).await?;
                                     conversation = compaction.conversation;
                                     did_recovery_compact_this_iteration = true;
                                     yield AgentEvent::HistoryReplaced(conversation.clone());
@@ -3176,7 +3155,7 @@ impl Agent {
                             // continue from last user message after recovery compact
                         }
                         None if self.has_pending_steers(&session_config.id).await => {}
-                        None if self.goal.lock().await.is_some() && !goal_check_pending => {
+                        None if !goal_check_pending && self.goal.lock().await.is_some() => {
                             goal_check_pending = true;
                             let goal = self.goal.lock().await.clone().unwrap();
                             let nudge = format!(
@@ -3195,27 +3174,26 @@ impl Agent {
                             );
                         }
 
-                        None if self.grind.lock().await.is_some() => {
-                            let grind = self.grind.lock().await.clone().unwrap();
-                            let nudge = format!(
-                                "Keep working. The grind goal is not yet complete:\n\n\
-                                 **Goal:** {grind}\n\n\
-                                 Continue until it is fully done."
-                            );
-                            let message = Message::user().with_text(&nudge)
-                                .with_visibility(false, true);
-                            push_message_with_id(&mut messages_to_add, message);
-                            yield AgentEvent::Message(
-                                Message::assistant().with_system_notification(
-                                    SystemNotificationType::InlineMessage,
-                                    format!("Grind: {grind}"),
-                                )
-                            );
-                        }
-
                         None => {
-                            self.set_goal(None).await;
-                            self.set_grind(None).await;
+                            let grind_opt = self.grind.lock().await.clone();
+                            if let Some(grind) = grind_opt {
+                                let nudge = format!(
+                                    "Keep working. The grind goal is not yet complete:\n\n\
+                                     **Goal:** {grind}\n\n\
+                                     Continue until it is fully done."
+                                );
+                                let message = Message::user().with_text(&nudge)
+                                    .with_visibility(false, true);
+                                push_message_with_id(&mut messages_to_add, message);
+                                yield AgentEvent::Message(
+                                    Message::assistant().with_system_notification(
+                                        SystemNotificationType::InlineMessage,
+                                        format!("Grind: {grind}"),
+                                    )
+                                );
+                            } else {
+                                self.set_goal(None).await;
+                                self.set_grind(None).await;
                             // Recipe retry logic owns the turn whenever a
                             // retry_config is present: it runs success checks,
                             // on_failure, and max_retries. Only when no recipe
@@ -3262,7 +3240,33 @@ impl Agent {
                                     exit_chat = true;
                                 }
                                 Ok(_) => {
-                                    if !empty_response && provider_produced_content && text_only_nudges < MAX_TEXT_ONLY_NUDGES {
+                                    if provider_reached_output_token_limit
+                                        && output_token_continuations < MAX_OUTPUT_TOKEN_CONTINUATIONS
+                                    {
+                                        output_token_continuations += 1;
+                                        info!(
+                                            "Output token limit reached, sending continuation {}/{}",
+                                            output_token_continuations, MAX_OUTPUT_TOKEN_CONTINUATIONS
+                                        );
+                                        let message = push_message_with_id(
+                                            &mut messages_to_add,
+                                            Message::user()
+                                                .with_text(OUTPUT_TOKEN_LIMIT_CONTINUATION_MESSAGE)
+                                                .with_visibility(false, true),
+                                        );
+                                        yield AgentEvent::Message(message);
+                                    } else if provider_reached_output_token_limit
+                                        && output_token_continuations >= MAX_OUTPUT_TOKEN_CONTINUATIONS
+                                    {
+                                        warn!(
+                                            "Output token limit reached but max continuations ({}) exhausted",
+                                            MAX_OUTPUT_TOKEN_CONTINUATIONS
+                                        );
+                                        exit_chat = true;
+                                    } else if !empty_response
+                                        && provider_produced_content
+                                        && text_only_nudges < MAX_TEXT_ONLY_NUDGES
+                                    {
                                         text_only_nudges += 1;
                                         let message = push_message_with_id(
                                             &mut messages_to_add,
@@ -3284,6 +3288,7 @@ impl Agent {
                                     exit_chat = true;
                                 }
                             }
+                            }
                         }
                     }
                 }
@@ -3297,6 +3302,8 @@ impl Agent {
                 if let Some(task) = tool_pair_summarization_task {
                     tool_pair_summarization_done = true;
                     if let Ok(summaries) = task.await {
+                        let mut all_ids_to_hide: Vec<String> = Vec::new();
+                        let mut summary_messages: Vec<Message> = Vec::new();
                         for (summary_msg, tool_id) in summaries {
                             let matching_ids: Vec<String> = conversation.messages()
                                 .iter()
@@ -3311,16 +3318,20 @@ impl Agent {
                                 .collect();
 
                             if matching_ids.len() == 2 {
-                                for id in &matching_ids {
-                                    session_manager.update_message_metadata(&session_config.id, id, |metadata| {
-                                        metadata.with_agent_invisible()
-                                    }).await?;
-                                }
-                                session_manager.add_message(&session_config.id, &summary_msg).await?;
+                                all_ids_to_hide.extend(matching_ids);
+                                summary_messages.push(summary_msg);
                             } else {
                                 warn!("Expected a tool request/reply pair, but found {} matching messages",
                                     matching_ids.len());
                             }
+                        }
+                        if !all_ids_to_hide.is_empty() {
+                            session_manager
+                                .set_messages_agent_invisible(&session_config.id, &all_ids_to_hide)
+                                .await?;
+                            session_manager
+                                .add_messages(&session_config.id, &summary_messages)
+                                .await?;
                         }
                     }
                 }
@@ -3355,8 +3366,29 @@ impl Agent {
                     }
                 }
 
-                for msg in &messages_to_add {
-                    session_manager.add_message(&session_config.id, msg).await?;
+                if !no_tools_called
+                    && provider_reached_output_token_limit
+                    && output_token_continuations < MAX_OUTPUT_TOKEN_CONTINUATIONS
+                    && !exit_chat
+                {
+                    output_token_continuations += 1;
+                    info!(
+                        "Output token limit reached with tool calls, sending continuation {}/{}",
+                        output_token_continuations, MAX_OUTPUT_TOKEN_CONTINUATIONS
+                    );
+                    let message = push_message_with_id(
+                        &mut messages_to_add,
+                        Message::user()
+                            .with_text(OUTPUT_TOKEN_LIMIT_CONTINUATION_MESSAGE)
+                            .with_visibility(false, true),
+                    );
+                    yield AgentEvent::Message(message);
+                }
+
+                if !messages_to_add.messages().is_empty() {
+                    session_manager
+                        .add_messages(&session_config.id, messages_to_add.messages())
+                        .await?;
                 }
                 conversation.extend(messages_to_add);
 
@@ -3849,8 +3881,10 @@ impl Agent {
         );
 
         // the response may be contained in ```json ```, strip that before parsing json
-        let re = Regex::new(r"(?s)```[^\n]*\n(.*?)\n```").unwrap();
-        let clean_content = re
+        static CODE_FENCE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"(?s)```[^\n]*\n(.*?)\n```").expect("valid static regex")
+        });
+        let clean_content = CODE_FENCE_RE
             .captures(&content)
             .and_then(|caps| caps.get(1).map(|m| m.as_str()))
             .unwrap_or(&content)
@@ -3901,7 +3935,10 @@ impl Agent {
                 let activities_text = activities_text.trim();
 
                 // Regex to remove bullet markers or numbers with an optional dot.
-                let bullet_re = Regex::new(r"^[•\-*\d]+\.?\s*").expect("Invalid regex");
+                static BULLET_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+                    Regex::new(r"^[•\-*\d]+\.?\s*").expect("Invalid regex")
+                });
+                let bullet_re = &*BULLET_RE;
 
                 // Process each line in the activities section.
                 let activities: Vec<String> = activities_text
@@ -4554,7 +4591,17 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         }
     }
 
-    struct ChunkedTextProvider;
+    struct ChunkedTextProvider {
+        call_count: AtomicUsize,
+    }
+
+    impl ChunkedTextProvider {
+        fn new() -> Self {
+            Self {
+                call_count: AtomicUsize::new(0),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl crate::providers::base::Provider for ChunkedTextProvider {
@@ -4565,6 +4612,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
             _messages: &[Message],
             _tools: &[Tool],
         ) -> Result<MessageStream, ProviderError> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
             let usage = ProviderUsage::new("mock-model".to_string(), Usage::default());
             Ok(Box::pin(futures::stream::iter(vec![
                 Ok((Some(Message::assistant().with_text("streamed ")), None)),
@@ -4607,13 +4655,15 @@ echo start >> "$PLUGIN_ROOT/hook.log"
             _messages: &[Message],
             _tools: &[Tool],
         ) -> Result<MessageStream, ProviderError> {
-            self.call_count.fetch_add(1, Ordering::SeqCst);
+            let call_num = self.call_count.fetch_add(1, Ordering::SeqCst);
             let message_id = "provider-output-limit";
             let content = Message::assistant()
                 .with_text("Partial answer")
                 .with_id(message_id);
             let mut marker = Message::assistant().with_id(message_id);
-            marker.metadata.output_token_limit_reached = true;
+            if call_num == 0 {
+                marker.metadata.output_token_limit_reached = true;
+            }
             let usage = ProviderUsage::new("mock-model".to_string(), Usage::default());
 
             let mut events = Vec::new();
@@ -4783,6 +4833,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
     fn visible_texts(messages: &[Message]) -> Vec<String> {
         messages
             .iter()
+            .filter(|m| m.is_user_visible())
             .map(Message::as_concat_text)
             .filter(|text| !text.is_empty())
             .collect()
@@ -4834,7 +4885,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
 
         run_stop_hook_test_turn(&agent, &session_id, "hello").await?;
 
-        assert_eq!(provider.call_count(), 1);
+        assert_eq!(provider.call_count(), 5);
         let session = agent
             .config
             .session_manager
@@ -4871,7 +4922,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         run_stop_hook_test_turn(&agent, &session_id, "second").await?;
 
         assert_eq!(env.hook_invocations(), 1);
-        assert_eq!(provider.call_count(), 2);
+        assert_eq!(provider.call_count(), 8);
         Ok(())
     }
 
@@ -4931,7 +4982,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         while let Some(event) = visible_stream.next().await {
             event?;
         }
-        assert_eq!(provider.call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.call_count.load(Ordering::SeqCst), 4);
         assert_eq!(env.hook_invocations(), 1);
 
         let final_session_config = SessionConfig {
@@ -4950,7 +5001,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         while let Some(event) = final_stream.next().await {
             event?;
         }
-        assert_eq!(provider.call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.call_count.load(Ordering::SeqCst), 8);
         assert_eq!(env.hook_invocations(), 1);
         Ok(())
     }
@@ -4966,7 +5017,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
 
         assert_eq!(
             provider.call_count(),
-            3,
+            6,
             "cap=2 should allow two blocked retries, then override on the third block"
         );
         assert_eq!(
@@ -5031,7 +5082,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
 
         assert_eq!(
             provider.call_count(),
-            4,
+            10,
             "each turn should honor one block, retry, then stop when the next Stop hook allows"
         );
         assert_eq!(env.hook_invocations(), 4);
@@ -5052,13 +5103,14 @@ echo start >> "$PLUGIN_ROOT/hook.log"
     #[tokio::test]
     async fn stop_hook_payload_includes_streamed_assistant_reply_text() -> Result<()> {
         let env = StopHookTestEnv::new(RECORD_PAYLOAD_SCRIPT)?;
-        let provider = Arc::new(ChunkedTextProvider);
+        let provider = Arc::new(ChunkedTextProvider::new());
         let (agent, session_id) =
             create_test_agent(env.data_dir(), env.hook_manager(), provider).await?;
 
         let messages = run_stop_hook_test_turn(&agent, &session_id, "hello").await?;
         let texts = visible_texts(&messages);
-        assert_eq!(texts.join(""), "streamed assistant reply");
+        let first_reply = texts.iter().take(2).cloned().collect::<Vec<_>>().join("");
+        assert_eq!(first_reply, "streamed assistant reply");
 
         let payload = env.stop_payload()?;
         assert_eq!(payload.get("event").and_then(Value::as_str), Some("Stop"));

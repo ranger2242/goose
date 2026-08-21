@@ -12,15 +12,21 @@ pub const AGENTS_MD_FILENAME: &str = "AGENTS.md";
 
 pub fn get_context_filenames() -> Vec<String> {
     use crate::config::Config;
+    use std::sync::OnceLock;
 
-    Config::global()
-        .get_param::<Vec<String>>("CONTEXT_FILE_NAMES")
-        .unwrap_or_else(|_| {
-            vec![
-                GOOSE_HINTS_FILENAME.to_string(),
-                AGENTS_MD_FILENAME.to_string(),
-            ]
+    static CACHED: OnceLock<Vec<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            Config::global()
+                .get_param::<Vec<String>>("CONTEXT_FILE_NAMES")
+                .unwrap_or_else(|_| {
+                    vec![
+                        GOOSE_HINTS_FILENAME.to_string(),
+                        AGENTS_MD_FILENAME.to_string(),
+                    ]
+                })
         })
+        .clone()
 }
 
 #[derive(Default)]
@@ -126,7 +132,7 @@ fn load_hints_from_directory(
     }
 
     let git_root = find_git_root(working_dir);
-    let import_boundary = git_root.unwrap_or(working_dir);
+    let import_boundary = git_root.as_deref().unwrap_or(working_dir);
     let gitignore = Gitignore::empty();
 
     let mut directories: Vec<PathBuf> = directory
@@ -167,12 +173,26 @@ fn load_hints_from_directory(
     }
 }
 
-fn find_git_root(start_dir: &Path) -> Option<&Path> {
-    let mut check_dir = start_dir;
+use std::sync::{LazyLock, Mutex};
+
+static GIT_ROOT_CACHE: LazyLock<Mutex<std::collections::HashMap<PathBuf, Option<PathBuf>>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn find_git_root(start_dir: &Path) -> Option<PathBuf> {
+    let canonical = start_dir
+        .canonicalize()
+        .unwrap_or_else(|_| start_dir.to_path_buf());
+    if let Some(cached) = GIT_ROOT_CACHE.lock().ok()?.get(&canonical) {
+        return cached.clone();
+    }
+
+    let mut check_dir = canonical.as_path();
+    let mut result = None;
 
     loop {
         if check_dir.join(".git").exists() {
-            return Some(check_dir);
+            result = Some(check_dir.to_path_buf());
+            break;
         }
         if let Some(parent) = check_dir.parent() {
             check_dir = parent;
@@ -181,7 +201,10 @@ fn find_git_root(start_dir: &Path) -> Option<&Path> {
         }
     }
 
-    None
+    if let Ok(mut cache) = GIT_ROOT_CACHE.lock() {
+        cache.insert(canonical, result.clone());
+    }
+    result
 }
 
 fn get_local_directories(git_root: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
@@ -213,7 +236,7 @@ fn get_local_directories(git_root: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
 /// is no git root, only `cwd/.gitignore` is loaded.
 pub fn build_gitignore(cwd: &Path) -> Gitignore {
     let git_root = find_git_root(cwd);
-    let directories = get_local_directories(git_root, cwd);
+    let directories = get_local_directories(git_root.as_deref(), cwd);
 
     let mut builder = GitignoreBuilder::new(cwd);
     for dir in &directories {
@@ -268,9 +291,9 @@ pub fn load_hint_files(
         }
     }
     let git_root = find_git_root(cwd);
-    let local_directories = get_local_directories(git_root, cwd);
+    let local_directories = get_local_directories(git_root.as_deref(), cwd);
 
-    let import_boundary = git_root.unwrap_or(cwd);
+    let import_boundary = git_root.as_deref().unwrap_or(cwd);
 
     for directory in &local_directories {
         for hints_filename in hints_filenames {
